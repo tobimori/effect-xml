@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -5,30 +6,36 @@ import * as SchemaAST from "effect/SchemaAST";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import { Attribute, isAttribute } from "../ast/attribute.ts";
-import { isComment } from "../ast/comment.ts";
-import { isChild, isElement, type Child } from "../ast/element.ts";
-import { isProcessingInstruction } from "../ast/processing-instruction.ts";
-import { isCData, isText } from "../ast/text.ts";
-import { isXmlWhitespace } from "../parser/character.ts";
+import {
+  elementExpandedName,
+  findAttribute,
+  indexNamespacedAttributes,
+  isNamespaceDeclarationKey,
+  isXmlChild,
+  isXmlElement,
+  isXmlSpaceAttributeKey,
+  type XmlChild,
+  type XmlElement,
+} from "../encoding/element.ts";
+import { isNcName, isXmlWhitespace } from "../internal/xml-char.ts";
+import {
+  codecNameLabel,
+  expandedNameKey,
+  hasExpandedName,
+  withLocalName,
+  type ResolvedCodecName,
+} from "./codec-name.ts";
 import {
   CurrentDecodeState,
   CurrentEncodeState,
   CurrentStructDecodeIssues,
   CurrentXmlElementDecodeContext,
-  isXmlSpaceAttribute,
+  locationFromProjection,
   PlacementBindings,
-  registerEncodedRest,
-  rootXmlNamespaceScope,
+  type DecodeState,
   type ProjectedNode,
   type StructDecodeIssuesState,
 } from "./context.ts";
-import {
-  codecNameLabel,
-  hasExpandedName,
-  withLocalName,
-  type ResolvedCodecName,
-} from "./codec-name.ts";
 import { delegate, delegateRequired } from "./delegate.ts";
 import { failIssues } from "./issue.ts";
 import {
@@ -42,27 +49,29 @@ import {
   type ConcreteChildPlacement,
   type ElementContent,
   type ElementPlacement,
+  type EncodedAttribute,
   type PlacementToken,
-  type RestPlacement,
   type SingleChildPlacement,
   type StructField,
 } from "./metadata.ts";
 import { canonicalizeOrderedChildren, validateOrderedChildren } from "./ordered-content.ts";
 import { guardProduct } from "./path-guard.ts";
-import { snapshotRestNamespaces, type Rest } from "./rest.ts";
+import { associateSource, sourceForIssue } from "./provenance.ts";
 
-type FieldPlacement = AttributePlacement | SingleChildPlacement | ArrayPlacement | RestPlacement;
+export interface StructOptions {
+  /**
+   * When `true`, enforces that known child elements appear in field declaration
+   * order (matching XSD `xs:sequence`). Defaults to `false`.
+   */
+  readonly ordered?: boolean;
+}
+
+type FieldPlacement = AttributePlacement | SingleChildPlacement | ArrayPlacement;
 
 interface FieldSpec {
   readonly key: PropertyKey;
   readonly placement: FieldPlacement;
   readonly optional: boolean;
-}
-
-interface FieldPlan {
-  readonly spec: FieldSpec;
-  readonly placement: FieldPlacement;
-  readonly children: ReadonlyArray<OwnedChildPlacement>;
 }
 
 interface OwnedElementPlacement {
@@ -74,6 +83,31 @@ interface OwnedElementPlacement {
 type OwnedChildPlacement =
   | OwnedElementPlacement
   | Exclude<ConcreteChildPlacement, ElementPlacement>;
+
+interface FieldPlan {
+  readonly spec: FieldSpec;
+  readonly placement: FieldPlacement;
+  readonly children: ReadonlyArray<OwnedChildPlacement>;
+}
+
+interface StructDispatch {
+  readonly fieldPlans: ReadonlyArray<FieldPlan>;
+  readonly childPlans: ReadonlyArray<FieldPlan>;
+  readonly elementOwners: ReadonlyMap<string, number>;
+  readonly textOwner: number | undefined;
+  readonly hasNamespacedAttribute: boolean;
+}
+
+interface BranchProvenanceState {
+  state?: DecodeState;
+  element?: XmlElement;
+  projected?: ReadonlyMap<PropertyKey, ProjectedNode>;
+}
+
+const CurrentBranchProvenance = Context.Reference<BranchProvenanceState | undefined>(
+  "effect-xml/schema/CurrentBranchProvenance",
+  { defaultValue: () => undefined },
+);
 
 const encodedOptional = (field: StructField) =>
   SchemaAST.isOptional(SchemaAST.toEncoded(field.ast));
@@ -91,6 +125,7 @@ const resolvedFieldPlacement = (spec: FieldSpec, resolveSuspended: boolean) => {
   if (
     placement === undefined ||
     placement.kind === "struct" ||
+    placement.kind === "struct-union" ||
     placement.kind === "document" ||
     placement.kind === "tuple"
   ) {
@@ -110,7 +145,7 @@ const resolveFieldChildren = (spec: FieldSpec, resolveSuspended: boolean) => {
       error: `Xml.Struct field ${String(spec.key)} has unresolved XML placement`,
     };
   }
-  if (fieldPlacement.kind === "attribute" || fieldPlacement.kind === "rest") {
+  if (fieldPlacement.kind === "attribute") {
     return { placements, complete: true, error };
   }
   const childPlacement = fieldPlacement.kind === "array" ? fieldPlacement.item : fieldPlacement;
@@ -125,6 +160,10 @@ const resolveFieldChildren = (spec: FieldSpec, resolveSuspended: boolean) => {
       placement.name.localName ?? (Predicate.isString(spec.key) ? spec.key : undefined);
     if (localName === undefined) {
       error = `Xml.Struct cannot infer an XML name from symbol field ${String(spec.key)}`;
+      return { placements, complete: false, error };
+    }
+    if (!isNcName(localName)) {
+      error = `Xml.Struct inferred XML element name ${JSON.stringify(localName)} is not an NCName`;
       return { placements, complete: false, error };
     }
     placements.push({
@@ -143,10 +182,33 @@ const resolveFieldPlan = (spec: FieldSpec, resolveSuspended: boolean): FieldPlan
     spec,
     placement,
     children:
-      placement.kind === "attribute" || placement.kind === "rest"
-        ? []
-        : resolveFieldChildren(spec, resolveSuspended).placements,
+      placement.kind === "attribute" ? [] : resolveFieldChildren(spec, resolveSuspended).placements,
   };
+};
+
+const buildDispatch = (fieldPlans: ReadonlyArray<FieldPlan>): StructDispatch => {
+  const childPlans: Array<FieldPlan> = [];
+  const elementOwners = new Map<string, number>();
+  let textOwner: number | undefined;
+  let hasNamespacedAttribute = false;
+
+  for (const plan of fieldPlans) {
+    if (plan.placement.kind === "attribute") {
+      if (plan.placement.name.namespaceUri !== undefined) hasNamespacedAttribute = true;
+      continue;
+    }
+    const order = childPlans.length;
+    childPlans.push(plan);
+    for (const child of plan.children) {
+      if (child.kind === "element") {
+        elementOwners.set(expandedNameKey(child.name.namespaceUri, child.name.localName), order);
+      } else {
+        textOwner = order;
+      }
+    }
+  }
+
+  return { fieldPlans, childPlans, elementOwners, textOwner, hasNamespacedAttribute };
 };
 
 const ownershipKey = (placement: OwnedChildPlacement) => {
@@ -157,43 +219,35 @@ const ownershipKey = (placement: OwnedChildPlacement) => {
       placement.name.localName,
     ]);
   }
-  return placement.kind === "processing-instruction"
-    ? JSON.stringify([placement.kind, placement.target])
-    : placement.kind;
+  return placement.kind;
 };
 
-const ownershipDescription = (placement: OwnedChildPlacement) => {
-  if (placement.kind === "element") {
-    return `XML element ${JSON.stringify(codecNameLabel(placement.name))}`;
-  }
-  if (placement.kind === "processing-instruction") {
-    return `XML processing instruction ${JSON.stringify(placement.target)}`;
-  }
-  return `XML ${placement.kind}`;
-};
+const ownershipDescription = (placement: OwnedChildPlacement) =>
+  placement.kind === "element"
+    ? `XML element ${JSON.stringify(codecNameLabel(placement.name))}`
+    : `XML ${placement.kind}`;
 
 const ownershipConflict = (specs: ReadonlyArray<FieldSpec>, resolveSuspended: boolean) => {
   const ownership = new Map<string, PropertyKey>();
-  let restOwner: PropertyKey | undefined;
 
   for (const spec of specs) {
     const fieldPlacement = resolvedFieldPlacement(spec, resolveSuspended);
     if (fieldPlacement === undefined) {
-      if (resolveSuspended)
+      if (resolveSuspended) {
         return `Xml.Struct field ${String(spec.key)} has unresolved XML placement`;
-      continue;
-    }
-    if (fieldPlacement.kind === "rest") {
-      if (restOwner !== undefined) {
-        return `Xml.Struct fields ${String(restOwner)} and ${String(spec.key)} both consume remaining XML content`;
       }
-      restOwner = spec.key;
       continue;
     }
     if (fieldPlacement.kind === "attribute") {
       const name = resolveAttributeName(fieldPlacement, spec.key);
       if (name === undefined) {
         return `Xml.Struct cannot infer an XML name from symbol field ${String(spec.key)}`;
+      }
+      if (!isNcName(name.localName)) {
+        return `Xml.Struct inferred XML attribute name ${JSON.stringify(name.localName)} is not an NCName`;
+      }
+      if (name.localName === "xmlns" && name.namespaceUri === undefined) {
+        return 'XML attribute name "xmlns" is reserved for namespace declarations';
       }
       const key = JSON.stringify(["attribute", name.namespaceUri ?? null, name.localName]);
       const owner = ownership.get(key);
@@ -245,12 +299,7 @@ const provideFieldNames = <Value, Error, Services>(
 ) =>
   Effect.suspend(() => {
     const fieldPlacement = resolvedFieldPlacement(spec, true);
-    if (fieldPlacement?.kind === "attribute") {
-      const name = resolveAttributeName(fieldPlacement, spec.key);
-      return name === undefined || fieldPlacement.name.localName !== undefined
-        ? effect
-        : provideBindings([{ token: fieldPlacement.token, name }], effect);
-    }
+    if (fieldPlacement?.kind === "attribute") return effect;
     const resolved = resolveFieldChildren(spec, true);
     const bindings: Array<{ readonly token: PlacementToken; readonly name: ResolvedCodecName }> =
       [];
@@ -270,7 +319,7 @@ const bindFieldNames = (field: StructField, spec: FieldSpec): StructField =>
   );
 
 const needsFieldNameBinding = (spec: FieldSpec) => {
-  if (spec.placement.kind === "attribute") return spec.placement.name.localName === undefined;
+  if (spec.placement.kind === "attribute") return false;
   const resolved = resolveFieldChildren(spec, false);
   return (
     !resolved.complete ||
@@ -284,17 +333,31 @@ const needsFieldNameBinding = (spec: FieldSpec) => {
 const duplicateIssue = (
   key: PropertyKey,
   description: string,
-  input: ReadonlyArray<Child | undefined>,
+  input: ReadonlyArray<XmlChild | undefined>,
   options: SchemaAST.ParseOptions,
-) =>
-  new SchemaIssue.Pointer(
-    [key],
-    new SchemaIssue.InvalidValue({ message: `Duplicate known ${description}` }, input, options),
+  offendingChild: XmlChild | undefined,
+  owner: XmlElement | undefined,
+  state: DecodeState | undefined,
+) => {
+  const leaf = new SchemaIssue.InvalidValue(
+    { message: `Duplicate known ${description}` },
+    input,
+    options,
   );
+  let location =
+    offendingChild !== undefined && isXmlElement(offendingChild)
+      ? state?.positions.get(offendingChild)
+      : undefined;
+  if (location === undefined && owner !== undefined) {
+    location = state?.positions.get(owner);
+  }
+  const located =
+    location === undefined ? leaf : associateSource(leaf, { location: () => location });
+  return new SchemaIssue.Pointer([key], located);
+};
 
-const optionalBarePlacementIssue = <Input>(
+const optionalBareArrayIssue = <Input>(
   key: PropertyKey,
-  kind: "array" | "rest",
   input: Input,
   options: SchemaAST.ParseOptions,
 ) =>
@@ -303,36 +366,29 @@ const optionalBarePlacementIssue = <Input>(
     new SchemaIssue.InvalidValue(
       {
         message:
-          kind === "array"
-            ? "An optional bare Xml.Array placement is ambiguous; use a required Xml.Array for zero-or-more, or an optional Xml.Element(Xml.Array(...)) wrapper when absence and an empty array must remain distinct"
-            : "An optional bare Xml.Rest placement is ambiguous because every owning element has a Rest value; use a required Xml.Rest field",
+          "An optional bare Xml.Array placement is ambiguous; use a required Xml.Array for zero-or-more, or an optional Xml.Element(Xml.Array(...)) wrapper when absence and an empty array must remain distinct",
       },
       input,
       options,
     ),
   );
 
-const matchesChild = (child: Child, placement: OwnedChildPlacement) => {
-  if (placement.kind === "element") {
-    return isElement(child) && hasExpandedName(child.name, placement.name);
-  }
-  if (placement.kind === "text") return isText(child);
-  if (placement.kind === "cdata") return isCData(child);
-  if (placement.kind === "comment") return isComment(child);
-  return isProcessingInstruction(child) && child.target === placement.target;
-};
-
-/** Maps unordered attributes and child-node fields through a standard Effect Struct. */
+/** Maps attributes and child-node fields through a standard Effect Struct. */
 export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructField>>>(
   fields: Fields,
+  structOptions: StructOptions = {},
 ): Schema.Codec<
   Schema.Struct.Type<Fields>,
   ElementContent,
   Schema.Struct.DecodingServices<Fields>,
   Schema.Struct.EncodingServices<Fields>
 > => {
+  const ordered = structOptions.ordered === true;
   const specs: Array<FieldSpec> = [];
-  const boundFields: Record<PropertyKey, StructField> = Object.create(null);
+  const boundFields: Record<PropertyKey, StructField> = Object.create(null) as Record<
+    PropertyKey,
+    StructField
+  >;
 
   for (const key of Reflect.ownKeys(fields)) {
     const field = fields[key]!;
@@ -340,6 +396,7 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
     if (
       placement === undefined ||
       placement.kind === "struct" ||
+      placement.kind === "struct-union" ||
       placement.kind === "document" ||
       placement.kind === "tuple"
     ) {
@@ -357,40 +414,99 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
   const conflict = ownershipConflict(specs, false);
   if (conflict !== undefined) throw new Error(conflict);
 
+  const isEmptyStruct = specs.length === 0;
   const optionalBareSpecs = () =>
     specs.flatMap((spec) => {
       if (!spec.optional) return [];
       const placement = resolvedFieldPlacement(spec, true);
-      return placement?.kind === "array" || placement?.kind === "rest"
-        ? [{ spec, kind: placement.kind }]
-        : [];
+      return placement?.kind === "array" ? [spec] : [];
     });
   const hasDynamicPlacements = specs.some((spec) => !resolveFieldChildren(spec, false).complete);
   const staticOptionalBareSpecs = hasDynamicPlacements ? undefined : optionalBareSpecs();
-  const staticFieldPlans = hasDynamicPlacements
+  const staticDispatch = hasDynamicPlacements
     ? undefined
-    : specs.map((spec) => resolveFieldPlan(spec, false));
-  const structured = specs.every((spec) => {
-    const placement = resolvedFieldPlacement(spec, false);
-    if (placement?.kind === "attribute") return true;
-    if (placement?.kind === "rest") return false;
-    const resolved = resolveFieldChildren(spec, false);
-    return resolved.complete && resolved.placements.every((child) => child.kind === "element");
-  });
+    : buildDispatch(specs.map((spec) => resolveFieldPlan(spec, false)));
   const fieldSchema = guardProduct(Schema.Struct(boundFields));
-  const raw = encoded(isElementContent, { kind: "struct", structured });
+  const raw = encoded(isElementContent, { kind: "struct" });
+
   const codec = raw.pipe(
     Schema.decodeTo(
       fieldSchema,
       SchemaTransformation.transformEffect({
         decode: (content, options) => {
+          if (isEmptyStruct) {
+            return Effect.flatMap(CurrentDecodeState, (state) =>
+              Effect.flatMap(CurrentXmlElementDecodeContext, (elementContext) => {
+                if (options.onExcessProperty === "error") {
+                  const preservesSpace = elementContext?.preservesSpace ?? false;
+                  const issues: Array<SchemaIssue.Issue> = [];
+                  const ownerLocation =
+                    content.element === undefined
+                      ? undefined
+                      : state?.positions.get(content.element);
+
+                  const addExcess = (
+                    description: string,
+                    value: XmlChild | string,
+                    node?: XmlElement,
+                  ) => {
+                    const issue = new SchemaIssue.InvalidValue(
+                      { message: `Unexpected ${description} in empty XML element content` },
+                      value,
+                      options,
+                    );
+                    const location =
+                      (node === undefined ? undefined : state?.positions.get(node)) ??
+                      ownerLocation;
+                    issues.push(
+                      location === undefined
+                        ? issue
+                        : associateSource(issue, { location: () => location }),
+                    );
+                  };
+
+                  if (content.element !== undefined) {
+                    for (const key of Object.keys(content.element.attributes)) {
+                      if (!isNamespaceDeclarationKey(key) && !isXmlSpaceAttributeKey(key)) {
+                        addExcess(
+                          `XML attribute ${JSON.stringify(key)}`,
+                          content.element.attributes[key]!,
+                        );
+                      }
+                    }
+                  } else {
+                    for (const attr of content.attributes) {
+                      addExcess(
+                        `XML attribute ${JSON.stringify(codecNameLabel(attr.name))}`,
+                        attr.value,
+                      );
+                    }
+                  }
+
+                  for (const child of canonicalizeOrderedChildren(content.children)) {
+                    if (Predicate.isString(child) && !preservesSpace && isXmlWhitespace(child)) {
+                      continue;
+                    }
+                    if (isXmlElement(child)) {
+                      addExcess(`XML element ${JSON.stringify(child.name)}`, child, child);
+                    } else {
+                      addExcess("text", child);
+                    }
+                  }
+
+                  if (issues.length > 0)
+                    return failIssues(fieldSchema.ast, issues, content, options);
+                }
+                return Effect.succeed({} as Schema.Struct.Encoded<typeof boundFields>);
+              }),
+            );
+          }
+
           const ambiguous = staticOptionalBareSpecs ?? optionalBareSpecs();
           if (ambiguous.length > 0) {
             return failIssues(
               fieldSchema.ast,
-              ambiguous.map(({ spec, kind }) =>
-                optionalBarePlacementIssue(spec.key, kind, content, options),
-              ),
+              ambiguous.map((spec) => optionalBareArrayIssue(spec.key, content, options)),
               content,
               options,
             );
@@ -401,172 +517,240 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
               new SchemaIssue.InvalidValue({ message: dynamicConflict }, content, options),
             );
           }
-          const fieldPlans = staticFieldPlans ?? specs.map((spec) => resolveFieldPlan(spec, true));
+          const dispatch =
+            staticDispatch ?? buildDispatch(specs.map((spec) => resolveFieldPlan(spec, true)));
           return Effect.flatMap(CurrentDecodeState, (state) =>
             Effect.flatMap(CurrentXmlElementDecodeContext, (elementContext) =>
-              Effect.flatMap(CurrentStructDecodeIssues, (scope) => {
-                const output: Record<
-                  PropertyKey,
-                  Attribute | Child | ReadonlyArray<Child> | Rest | undefined
-                > = Object.create(null);
-                const restPlan = fieldPlans.find(({ placement }) => placement.kind === "rest");
-                const contentChildren = canonicalizeOrderedChildren(content.children, state);
-                const projected = new Map<PropertyKey, ProjectedNode>();
-                const attributes = new Set<number>();
-                const claimedCanonicalChildren = new Set<number>();
-                const claimedOriginalChildren =
-                  restPlan === undefined ? undefined : new Set<number>();
-                const preservesSpace = elementContext?.preservesSpace ?? false;
+              Effect.flatMap(CurrentStructDecodeIssues, (scope) =>
+                Effect.flatMap(CurrentBranchProvenance, (branch) => {
+                  const output: Record<
+                    PropertyKey,
+                    XmlChild | ReadonlyArray<XmlChild> | undefined
+                  > = Object.create(null) as Record<
+                    PropertyKey,
+                    XmlChild | ReadonlyArray<XmlChild> | undefined
+                  >;
+                  const contentChildren = canonicalizeOrderedChildren(content.children);
+                  const projected = new Map<PropertyKey, ProjectedNode>();
+                  const claimedAttributeKeys = new Set<string>();
+                  const claimedAttrIndices = new Set<number>();
+                  const preservesSpace = elementContext?.preservesSpace ?? false;
 
-                for (let index = 0; index < content.attributes.length; index++) {
-                  const attribute = content.attributes[index];
-                  if (attribute !== undefined && isXmlSpaceAttribute(attribute)) {
-                    attributes.add(index);
-                  }
-                }
+                  const namespacedAttrIndex =
+                    content.element !== undefined && dispatch.hasNamespacedAttribute
+                      ? indexNamespacedAttributes(content.element)
+                      : undefined;
 
-                for (const {
-                  children: childPlacements,
-                  placement: fieldPlacement,
-                  spec,
-                } of fieldPlans) {
-                  if (fieldPlacement.kind === "rest") continue;
-                  if (fieldPlacement.kind === "attribute") {
+                  // Match attributes
+                  for (const { placement: fieldPlacement, spec } of dispatch.fieldPlans) {
+                    if (fieldPlacement.kind !== "attribute") continue;
                     const name = resolveAttributeName(fieldPlacement, spec.key)!;
-                    const matches: Array<number> = [];
-                    for (let index = 0; index < content.attributes.length; index++) {
-                      const attribute = content.attributes[index];
-                      if (attribute !== undefined && hasExpandedName(attribute.name, name)) {
-                        matches.push(index);
+                    if (content.element !== undefined) {
+                      const matched = findAttribute(content.element, name, namespacedAttrIndex);
+                      if (matched !== undefined) {
+                        output[spec.key] = matched.value;
+                        claimedAttributeKeys.add(matched.key);
+                      }
+                    } else {
+                      const matches: Array<number> = [];
+                      for (let index = 0; index < content.attributes.length; index++) {
+                        const attr = content.attributes[index];
+                        if (attr !== undefined && hasExpandedName(attr.name, name)) {
+                          matches.push(index);
+                        }
+                      }
+                      const first = matches[0];
+                      if (first !== undefined) {
+                        output[spec.key] = content.attributes[first]!.value;
+                        for (const index of matches) claimedAttrIndices.add(index);
+                      }
+                      if (matches.length > 1) {
+                        const issue = new SchemaIssue.Pointer(
+                          [spec.key],
+                          new SchemaIssue.InvalidValue(
+                            {
+                              message: `Duplicate known XML attribute ${JSON.stringify(codecNameLabel(name))}`,
+                            },
+                            matches.map((index) => content.attributes[index]),
+                            options,
+                          ),
+                        );
+                        scope?.issues.push(issue);
+                        if (scope !== undefined) scope.input = content;
                       }
                     }
-                    const first = matches[0];
-                    if (first !== undefined) {
-                      const attribute = content.attributes[first]!;
-                      output[spec.key] = attribute;
-                      projected.set(spec.key, attribute);
-                      for (const index of matches) attributes.add(index);
-                    }
-                    if (matches.length > 1) {
-                      const issue = new SchemaIssue.Pointer(
-                        [spec.key],
-                        new SchemaIssue.InvalidValue(
-                          {
-                            message: `Duplicate known XML attribute ${JSON.stringify(codecNameLabel(name))}`,
-                          },
-                          matches.map((index) => content.attributes[index]),
-                          options,
-                        ),
+                  }
+
+                  // O(1) child dispatch via precomputed expanded-name map
+                  const matchesByPlan = new Map<number, Array<number>>();
+                  const claimedChildren = new Set<number>();
+                  let maxOrderIndex = -1;
+
+                  for (let childIndex = 0; childIndex < contentChildren.length; childIndex++) {
+                    const child = contentChildren[childIndex]!;
+                    let matchedOrder: number | undefined;
+                    if (isXmlElement(child)) {
+                      const expanded = elementExpandedName(child);
+                      matchedOrder = dispatch.elementOwners.get(
+                        expandedNameKey(expanded.namespaceUri, expanded.localName),
                       );
-                      scope?.issues.push(issue);
-                      if (scope !== undefined) scope.input = content;
+                    } else {
+                      matchedOrder = dispatch.textOwner;
                     }
-                    continue;
-                  }
 
-                  const matchesPlacement = (child: Child) =>
-                    childPlacements.some((placement) => matchesChild(child, placement));
-                  const matches: Array<number> = [];
-                  for (let index = 0; index < contentChildren.length; index++) {
-                    const child = contentChildren[index];
-                    if (child !== undefined && matchesPlacement(child)) matches.push(index);
-                  }
-                  if (claimedOriginalChildren !== undefined) {
-                    for (let index = 0; index < content.children.length; index++) {
-                      const child = content.children[index];
-                      if (child !== undefined && matchesPlacement(child)) {
-                        claimedOriginalChildren.add(index);
-                      }
-                    }
-                  }
+                    if (matchedOrder === undefined) continue;
+                    const matchedPlan = dispatch.childPlans[matchedOrder]!;
+                    claimedChildren.add(childIndex);
 
-                  if (fieldPlacement.kind === "array") {
-                    const values = canonicalizeOrderedChildren(
-                      matches.map((index) => contentChildren[index]!),
-                      state,
-                    );
-                    output[spec.key] = values;
-                    projected.set(spec.key, values);
-                    for (const index of matches) claimedCanonicalChildren.add(index);
-                  } else {
-                    const first = matches[0];
-                    if (first !== undefined) {
-                      const child = contentChildren[first]!;
-                      output[spec.key] = child;
-                      projected.set(spec.key, child);
-                      for (const index of matches) claimedCanonicalChildren.add(index);
-                    }
-                    if (matches.length > 1) {
-                      const description =
-                        childPlacements.length === 1
-                          ? ownershipDescription(childPlacements[0]!)
-                          : "XML child content";
-                      const issue = duplicateIssue(
-                        spec.key,
-                        description,
-                        matches.map((index) => contentChildren[index]),
+                    if (ordered && matchedOrder < maxOrderIndex) {
+                      const rawIssue = new SchemaIssue.InvalidValue(
+                        {
+                          message: `XML child for field ${JSON.stringify(String(matchedPlan.spec.key))} appeared out of order`,
+                        },
+                        child,
                         options,
                       );
-                      scope?.issues.push(issue);
+                      let location = isXmlElement(child) ? state?.positions.get(child) : undefined;
+                      if (location === undefined && content.element !== undefined) {
+                        location = state?.positions.get(content.element);
+                      }
+                      const located =
+                        location === undefined
+                          ? rawIssue
+                          : associateSource(rawIssue, { location: () => location });
+                      scope?.issues.push(new SchemaIssue.Pointer([matchedPlan.spec.key], located));
                       if (scope !== undefined) scope.input = content;
+                      continue;
                     }
-                  }
-                }
 
-                if (restPlan !== undefined) {
-                  const restAttributes = content.attributes.filter(
-                    (_, index) => !attributes.has(index),
-                  );
-                  const restChildren = content.children.filter(
-                    (_, index) => !claimedOriginalChildren!.has(index),
-                  );
-                  output[restPlan.spec.key] = {
-                    attributes: restAttributes,
-                    children: restChildren,
-                    namespaces: snapshotRestNamespaces(
-                      elementContext?.scope ?? state?.namespaceRoot ?? rootXmlNamespaceScope(),
-                      state?.namespaceSnapshots,
-                    ),
-                  };
-                } else {
-                  for (let index = 0; index < content.attributes.length; index++) {
-                    if (!attributes.has(index)) {
-                      const attribute = content.attributes[index]!;
-                      const key = Symbol(`XML attribute ${attribute.name.qualifiedName}`);
-                      output[key] = attribute;
-                      projected.set(key, attribute);
+                    if (ordered) maxOrderIndex = matchedOrder;
+                    let list = matchesByPlan.get(matchedOrder);
+                    if (list === undefined) {
+                      list = [];
+                      matchesByPlan.set(matchedOrder, list);
+                    }
+                    list.push(childIndex);
+                  }
+
+                  // Populate child fields
+                  for (let order = 0; order < dispatch.childPlans.length; order++) {
+                    const plan = dispatch.childPlans[order]!;
+                    const { placement: fieldPlacement, spec, children: childPlacements } = plan;
+                    const matches = matchesByPlan.get(order) ?? [];
+
+                    if (fieldPlacement.kind === "array") {
+                      const values = canonicalizeOrderedChildren(
+                        matches.map((index) => contentChildren[index]!),
+                      );
+                      output[spec.key] = values;
+                      projected.set(spec.key, values);
+                    } else {
+                      const first = matches[0];
+                      if (first !== undefined) {
+                        const child = contentChildren[first]!;
+                        output[spec.key] = child;
+                        projected.set(spec.key, child);
+                      } else if (!spec.optional && fieldPlacement.kind === "text") {
+                        // Required text field on an empty element (e.g. <Amt Cur="756"/>) decodes as ""
+                        output[spec.key] = "";
+                      }
+                      if (matches.length > 1) {
+                        const description =
+                          childPlacements.length === 1
+                            ? ownershipDescription(childPlacements[0]!)
+                            : "XML child content";
+                        const issue = duplicateIssue(
+                          spec.key,
+                          description,
+                          matches.map((index) => contentChildren[index]),
+                          options,
+                          contentChildren[matches[1]!],
+                          content.element,
+                          state,
+                        );
+                        scope?.issues.push(issue);
+                        if (scope !== undefined) scope.input = content;
+                      }
                     }
                   }
+
+                  // Excess attributes
+                  if (content.element !== undefined) {
+                    for (const key of Object.keys(content.element.attributes)) {
+                      if (
+                        claimedAttributeKeys.has(key) ||
+                        isNamespaceDeclarationKey(key) ||
+                        isXmlSpaceAttributeKey(key)
+                      ) {
+                        continue;
+                      }
+                      const symbol = Symbol(`XML attribute ${key}`);
+                      output[symbol] = content.element.attributes[key]!;
+                    }
+                  } else {
+                    for (let index = 0; index < content.attributes.length; index++) {
+                      if (claimedAttrIndices.has(index)) continue;
+                      const attr = content.attributes[index]!;
+                      const symbol = Symbol(`XML attribute ${codecNameLabel(attr.name)}`);
+                      output[symbol] = attr.value;
+                    }
+                  }
+
+                  // Excess children
                   for (let index = 0; index < contentChildren.length; index++) {
-                    if (claimedCanonicalChildren.has(index)) continue;
+                    if (claimedChildren.has(index)) continue;
                     const child = contentChildren[index]!;
-                    if (isText(child) && !preservesSpace && isXmlWhitespace(child.value)) continue;
-                    let description = "XML content";
-                    if (isElement(child)) description = child.name.qualifiedName;
-                    else if (isText(child)) description = "Text";
-                    const key = Symbol(`XML child ${description} ${index}`);
-                    output[key] = child;
-                    projected.set(key, child);
+                    if (Predicate.isString(child) && !preservesSpace && isXmlWhitespace(child)) {
+                      continue;
+                    }
+                    const description = isXmlElement(child) ? child.name : "Text";
+                    const symbol = Symbol(`XML child ${description} ${index}`);
+                    output[symbol] = child;
+                    projected.set(symbol, child);
                   }
-                }
 
-                if (state !== undefined && content.element !== undefined) {
-                  state.projections.set(content.element, projected);
-                }
-                // Symbol keys are intentional unknown properties for Struct excess handling
-                return Effect.succeed(output as Schema.Struct.Encoded<typeof boundFields>);
-              }),
+                  if (state !== undefined && content.element !== undefined) {
+                    state.projections.set(content.element, projected);
+                    if (branch !== undefined) {
+                      branch.state = state;
+                      branch.element = content.element;
+                      branch.projected = projected;
+                    }
+                  }
+                  // Symbol keys are intentional unknown properties for Struct excess handling
+                  return Effect.succeed(output as Schema.Struct.Encoded<typeof boundFields>);
+                }),
+              ),
             ),
           );
         },
         encode: (values, options) => {
+          if (isEmptyStruct) {
+            if (options.onExcessProperty === "error" && Predicate.isObject(values)) {
+              const keys = Reflect.ownKeys(values);
+              if (keys.length > 0) {
+                const issues = keys.map(
+                  (key) =>
+                    new SchemaIssue.Pointer(
+                      [key],
+                      new SchemaIssue.InvalidValue(
+                        { message: `Unexpected property ${JSON.stringify(String(key))}` },
+                        values,
+                        options,
+                      ),
+                    ),
+                );
+                return failIssues(fieldSchema.ast, issues, values, options);
+              }
+            }
+            return Effect.succeed({ attributes: [], children: [] });
+          }
+
           const ambiguous = staticOptionalBareSpecs ?? optionalBareSpecs();
           if (ambiguous.length > 0) {
             return failIssues(
               fieldSchema.ast,
-              ambiguous.map(({ spec, kind }) =>
-                optionalBarePlacementIssue(spec.key, kind, values, options),
-              ),
+              ambiguous.map((spec) => optionalBareArrayIssue(spec.key, values, options)),
               values,
               options,
             );
@@ -577,17 +761,20 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
               new SchemaIssue.InvalidValue({ message: dynamicConflict }, values, options),
             );
           }
-          const fieldPlans = staticFieldPlans ?? specs.map((spec) => resolveFieldPlan(spec, true));
+          const dispatch =
+            staticDispatch ?? buildDispatch(specs.map((spec) => resolveFieldPlan(spec, true)));
           return Effect.flatMap(CurrentEncodeState, (state) => {
-            const attributes: Array<{ readonly key: PropertyKey; readonly value: Attribute }> = [];
-            const children: Array<Child> = [];
+            const attributes: Array<{
+              readonly key: PropertyKey;
+              readonly attr: EncodedAttribute;
+            }> = [];
+            const children: Array<XmlChild> = [];
             const issues: Array<SchemaIssue.Issue> = [];
-            let rest: { readonly key: PropertyKey; readonly value: Rest } | undefined;
             const encodedValues = values as {
               readonly [Key in keyof Fields]?: Fields[Key]["Encoded"];
             };
 
-            for (const { placement: fieldPlacement, spec } of fieldPlans) {
+            for (const { placement: fieldPlacement, spec } of dispatch.fieldPlans) {
               const value = encodedValues[spec.key as keyof Fields];
               if (value === undefined) {
                 if (!spec.optional) {
@@ -604,16 +791,16 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
                 }
                 continue;
               }
-              if (fieldPlacement.kind === "rest") {
-                rest = { key: spec.key, value: value as Rest };
-              } else if (fieldPlacement.kind === "attribute") {
-                if (isAttribute(value)) attributes.push({ key: spec.key, value });
-                else {
+              if (fieldPlacement.kind === "attribute") {
+                if (Predicate.isString(value)) {
+                  const name = resolveAttributeName(fieldPlacement, spec.key)!;
+                  attributes.push({ key: spec.key, attr: { name, value } });
+                } else {
                   issues.push(
                     new SchemaIssue.Pointer(
                       [spec.key],
                       new SchemaIssue.InvalidValue(
-                        { message: "Expected an encoded XML attribute" },
+                        { message: "Expected an encoded XML attribute string" },
                         value,
                         options,
                       ),
@@ -621,7 +808,7 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
                   );
                 }
               } else if (fieldPlacement.kind === "array") {
-                if (globalThis.Array.isArray(value) && value.every(isChild)) {
+                if (globalThis.Array.isArray(value) && value.every(isXmlChild)) {
                   for (const child of value) children.push(child);
                 } else {
                   issues.push(
@@ -635,7 +822,40 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
                     ),
                   );
                 }
-              } else if (isChild(value)) {
+              } else if (fieldPlacement.kind === "text") {
+                if (Predicate.isString(value)) {
+                  if (value.length === 0) {
+                    if (spec.optional) {
+                      issues.push(
+                        new SchemaIssue.Pointer(
+                          [spec.key],
+                          new SchemaIssue.InvalidValue(
+                            {
+                              message:
+                                "An optional XML text field cannot encode an empty string because absence and empty text are indistinguishable",
+                            },
+                            value,
+                            options,
+                          ),
+                        ),
+                      );
+                    }
+                  } else {
+                    children.push(value);
+                  }
+                } else {
+                  issues.push(
+                    new SchemaIssue.Pointer(
+                      [spec.key],
+                      new SchemaIssue.InvalidValue(
+                        { message: "Expected encoded XML text string" },
+                        value,
+                        options,
+                      ),
+                    ),
+                  );
+                }
+              } else if (isXmlChild(value)) {
                 children.push(value);
               } else {
                 issues.push(
@@ -651,69 +871,8 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
               }
             }
 
-            if (rest !== undefined) {
-              const modeledAttributeNames = new Set(
-                fieldPlans.flatMap(({ placement, spec }) => {
-                  if (placement.kind !== "attribute") return [];
-                  const name = resolveAttributeName(placement, spec.key);
-                  return name === undefined
-                    ? []
-                    : [JSON.stringify([name.namespaceUri ?? null, name.localName])];
-                }),
-              );
-              const expandedAttributes = new Set<string>();
-              for (const { value } of attributes) {
-                expandedAttributes.add(
-                  JSON.stringify([value.name.namespaceUri ?? null, value.name.localName]),
-                );
-              }
-              for (let index = 0; index < rest.value.attributes.length; index++) {
-                const attribute = rest.value.attributes[index]!;
-                const expandedName = JSON.stringify([
-                  attribute.name.namespaceUri ?? null,
-                  attribute.name.localName,
-                ]);
-                let message: string | undefined;
-                if (isXmlSpaceAttribute(attribute)) {
-                  message = "Xml.Rest cannot encode the xml:space control attribute";
-                } else if (modeledAttributeNames.has(expandedName)) {
-                  message = `Raw Rest attribute conflicts with modeled XML attribute ${JSON.stringify(attribute.name.qualifiedName)}`;
-                } else if (expandedAttributes.has(expandedName)) {
-                  message = `Duplicate raw XML attribute ${JSON.stringify(attribute.name.qualifiedName)}`;
-                }
-                if (message !== undefined) {
-                  issues.push(
-                    new SchemaIssue.Pointer(
-                      [rest.key, "attributes", index],
-                      new SchemaIssue.InvalidValue({ message }, attribute, options),
-                    ),
-                  );
-                }
-                expandedAttributes.add(expandedName);
-              }
-
-              const knownPlacements = fieldPlans.flatMap(({ children, placement }) =>
-                placement.kind === "attribute" || placement.kind === "rest" ? [] : children,
-              );
-              for (let index = 0; index < rest.value.children.length; index++) {
-                const child = rest.value.children[index]!;
-                if (knownPlacements.some((placement) => matchesChild(child, placement))) {
-                  issues.push(
-                    new SchemaIssue.Pointer(
-                      [rest.key, "children", index],
-                      new SchemaIssue.InvalidValue(
-                        { message: "Raw Rest child conflicts with a modeled XML child placement" },
-                        child,
-                        options,
-                      ),
-                    ),
-                  );
-                }
-              }
-            }
-
             if (issues.length > 0) return failIssues(fieldSchema.ast, issues, values, options);
-            if (state?.sortKeys !== false) {
+            if (state?.sortKeys === true) {
               attributes.sort((left, right) => {
                 const leftKey = String(left.key);
                 const rightKey = String(right.key);
@@ -724,17 +883,10 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
             }
             return Effect.mapEager(
               validateOrderedChildren(children, fieldSchema.ast, options),
-              (validChildren) => {
-                const output = {
-                  attributes: [
-                    ...attributes.map(({ value }) => value),
-                    ...(rest?.value.attributes ?? []),
-                  ],
-                  children: [...validChildren, ...(rest?.value.children ?? [])],
-                };
-                if (rest !== undefined) registerEncodedRest(state, output, rest.value);
-                return output;
-              },
+              (validChildren) => ({
+                attributes: attributes.map(({ attr }) => attr),
+                children: validChildren,
+              }),
             );
           });
         },
@@ -742,29 +894,61 @@ export const Struct = <const Fields extends Readonly<Record<PropertyKey, StructF
     ),
   );
 
+  const attachBranchProvenance = (
+    issue: SchemaIssue.Issue,
+    branch: BranchProvenanceState,
+  ): SchemaIssue.Issue => {
+    if (
+      branch.state === undefined ||
+      branch.element === undefined ||
+      branch.projected === undefined ||
+      sourceForIssue(issue) !== undefined
+    ) {
+      return issue;
+    }
+    const { state, element, projected } = branch;
+    return associateSource(issue, {
+      location: (path) => locationFromProjection(state, element, projected, path),
+    });
+  };
+
   const withStructuralIssues = <A, R>(
     effect: Effect.Effect<A, SchemaIssue.Issue, R>,
     options: SchemaAST.ParseOptions,
   ) => {
     const scope: StructDecodeIssuesState = { issues: [] };
-    const scoped = Effect.provideService(effect, CurrentStructDecodeIssues, scope);
+    const branch: BranchProvenanceState = {};
+    const scoped = Effect.provideService(
+      Effect.provideService(effect, CurrentStructDecodeIssues, scope),
+      CurrentBranchProvenance,
+      branch,
+    );
     return Effect.matchEffect(scoped, {
       onFailure: (fieldIssue) => {
-        if (scope.issues.length === 0) return Effect.fail(fieldIssue);
-        if (options.errors !== "all") return Effect.fail(scope.issues[0]!);
+        if (scope.issues.length === 0) {
+          return Effect.fail(attachBranchProvenance(fieldIssue, branch));
+        }
+        if (options.errors !== "all") {
+          return Effect.fail(attachBranchProvenance(scope.issues[0]!, branch));
+        }
         const combined: [SchemaIssue.Issue, ...Array<SchemaIssue.Issue>] = [
           scope.issues[0]!,
           ...scope.issues.slice(1),
           fieldIssue,
         ];
         return Effect.fail(
-          new SchemaIssue.Composite(fieldSchema.ast, combined, scope.input, options),
+          attachBranchProvenance(
+            new SchemaIssue.Composite(fieldSchema.ast, combined, scope.input, options),
+            branch,
+          ),
         );
       },
       onSuccess: (value) =>
         scope.issues.length === 0
           ? Effect.succeed(value)
-          : failIssues(fieldSchema.ast, scope.issues, scope.input, options),
+          : Effect.mapError(failIssues(fieldSchema.ast, scope.issues, scope.input, options), (i) =>
+              attachBranchProvenance(i, branch),
+            ),
     });
   };
 

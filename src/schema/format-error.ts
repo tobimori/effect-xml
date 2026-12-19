@@ -82,8 +82,7 @@ const withContext = (
   let message = initialMessage;
   const location = source?.location(path.slice(sourcePathStart), issue);
   if (location !== undefined) {
-    const sourceName = location.source === undefined ? "" : ` ${location.source}`;
-    message += `\n  at XML${sourceName}, line ${location.line}, column ${location.column} (offset ${location.start})`;
+    message += `\n  at XML, line ${location.line}, column ${location.column}`;
   }
   return path.length === 0 ? message : `${message}\n  at ${formatPath(path)}`;
 };

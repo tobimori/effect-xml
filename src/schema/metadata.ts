@@ -2,10 +2,8 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 
-import type { Attribute } from "../ast/attribute.ts";
-import type { Child, Element } from "../ast/element.ts";
-import type { CodecName } from "./codec-name.ts";
-import type { Rest } from "./rest.ts";
+import type { XmlChild, XmlElement } from "../encoding/element.ts";
+import type { CodecName, ResolvedCodecName } from "./codec-name.ts";
 
 const PlacementAnnotation = "effect-xml/placement";
 
@@ -21,24 +19,10 @@ export interface ElementPlacement {
   readonly kind: "element";
   readonly name: CodecName;
   readonly token: PlacementToken;
-  readonly structured: boolean;
 }
 
 export interface TextPlacement {
   readonly kind: "text";
-}
-
-export interface CDataPlacement {
-  readonly kind: "cdata";
-}
-
-export interface CommentPlacement {
-  readonly kind: "comment";
-}
-
-export interface ProcessingInstructionPlacement {
-  readonly kind: "processing-instruction";
-  readonly target: string;
 }
 
 export interface UnionPlacement {
@@ -46,21 +30,21 @@ export interface UnionPlacement {
   readonly members: ReadonlyArray<SingleChildPlacement>;
 }
 
+export interface StructPlacement {
+  readonly kind: "struct";
+}
+
+export interface StructUnionPlacement {
+  readonly kind: "struct-union";
+  readonly members: ReadonlyArray<StructPlacement | StructUnionPlacement>;
+}
+
 export interface SuspendPlacement {
   readonly kind: "suspend";
   readonly resolve: () => Placement | undefined;
 }
 
-export interface RestPlacement {
-  readonly kind: "rest";
-}
-
-export type ConcreteChildPlacement =
-  | ElementPlacement
-  | TextPlacement
-  | CDataPlacement
-  | CommentPlacement
-  | ProcessingInstructionPlacement;
+export type ConcreteChildPlacement = ElementPlacement | TextPlacement;
 
 export type SingleChildPlacement = ConcreteChildPlacement | UnionPlacement | SuspendPlacement;
 
@@ -79,23 +63,28 @@ export type Placement =
   | SingleChildPlacement
   | ArrayPlacement
   | TuplePlacement
-  | RestPlacement
-  | { readonly kind: "struct"; readonly structured: boolean }
+  | StructPlacement
+  | StructUnionPlacement
   | { readonly kind: "document" };
 
+export interface EncodedAttribute {
+  readonly name: ResolvedCodecName;
+  readonly value: string;
+}
+
 export interface ElementContent {
-  readonly element?: Element;
-  readonly attributes: ReadonlyArray<Attribute>;
-  readonly children: ReadonlyArray<Child>;
+  readonly element?: XmlElement;
+  readonly attributes: ReadonlyArray<EncodedAttribute>;
+  readonly children: ReadonlyArray<XmlChild>;
 }
 
 export type Encodes<A> = Schema.Constraint & { readonly Encoded: A };
-export type StructField = Encodes<Attribute | Child | ReadonlyArray<Child> | Rest | undefined>;
-export type ArrayItem = Encodes<Child>;
-export type TupleItem = Encodes<Child>;
-export type UnionMember = Encodes<Child>;
-export type FragmentContent = Encodes<Child | ReadonlyArray<Child> | undefined>;
-export type DocumentRoot = Encodes<Element>;
+export type StructField = Encodes<XmlChild | ReadonlyArray<XmlChild> | undefined>;
+export type ArrayItem = Encodes<XmlChild>;
+export type TupleItem = Encodes<XmlChild>;
+export type ChildUnionMember = Encodes<XmlChild>;
+export type StructUnionMember = Encodes<ElementContent>;
+export type DocumentRoot = Encodes<XmlElement>;
 
 /** Produces the declaration annotation used by XML-aware lazy boundaries. */
 export const placementAnnotations = (placement: Placement) => ({
@@ -113,12 +102,6 @@ export const encoded = <A>(
 export const encodedString = (placement: Placement) =>
   Schema.String.annotate(placementAnnotations(placement));
 
-/** Attaches XML placement without adding another validation or transformation boundary. */
-export const withPlacement = <S extends Schema.Top>(
-  schema: S,
-  placement: Placement,
-): S["Rebuild"] => schema.pipe(Schema.annotateEncoded(placementAnnotations(placement)));
-
 const annotationPlacement = (ast: SchemaAST.AST): Placement | undefined => {
   const value = ast.annotations?.[PlacementAnnotation];
   if (!Predicate.isObject(value) || !Predicate.hasProperty(value, "kind")) return undefined;
@@ -126,14 +109,11 @@ const annotationPlacement = (ast: SchemaAST.AST): Placement | undefined => {
     value.kind !== "attribute" &&
     value.kind !== "element" &&
     value.kind !== "text" &&
-    value.kind !== "cdata" &&
-    value.kind !== "comment" &&
-    value.kind !== "processing-instruction" &&
     value.kind !== "array" &&
     value.kind !== "tuple" &&
     value.kind !== "union" &&
+    value.kind !== "struct-union" &&
     value.kind !== "suspend" &&
-    value.kind !== "rest" &&
     value.kind !== "struct" &&
     value.kind !== "document"
   ) {
@@ -171,11 +151,13 @@ export const getPlacement = (schema: Schema.Constraint): Placement | undefined =
 export const isSingleChildPlacement = (placement: Placement): placement is SingleChildPlacement =>
   placement.kind === "element" ||
   placement.kind === "text" ||
-  placement.kind === "cdata" ||
-  placement.kind === "comment" ||
-  placement.kind === "processing-instruction" ||
   placement.kind === "union" ||
   placement.kind === "suspend";
+
+export const isStructContentPlacement = (
+  placement: Placement,
+): placement is StructPlacement | StructUnionPlacement =>
+  placement.kind === "struct" || placement.kind === "struct-union";
 
 export interface ChildPlacementResolution {
   readonly placements: ReadonlyArray<ConcreteChildPlacement>;
@@ -186,7 +168,7 @@ export interface ChildPlacementResolution {
 export const resolveChildPlacements = (
   placement: SingleChildPlacement,
   resolveSuspended: boolean,
-) => {
+): ChildPlacementResolution => {
   interface Work {
     readonly placement?: SingleChildPlacement;
     readonly exit?: SuspendPlacement;

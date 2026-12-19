@@ -1,8 +1,12 @@
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 
-import { isChild } from "../ast/element.ts";
-import { encoded, getPlacement, isSingleChildPlacement, type ArrayItem } from "./metadata.ts";
+import {
+  getPlacement,
+  isSingleChildPlacement,
+  placementAnnotations,
+  type ArrayItem,
+} from "./metadata.ts";
 import { orderedCollection } from "./ordered-content.ts";
 import { guardDescent, guardProduct } from "./path-guard.ts";
 
@@ -24,11 +28,8 @@ export const Array = <S extends ArrayItem>(
   if (placement === undefined || !isSingleChildPlacement(placement)) {
     throw new Error("Xml.Array requires a single XML child codec with retained placement");
   }
-  const raw = encoded(
-    // oxlint-disable-next-line anti-slop/no-unknown-parameters -- This is the ordered child-array boundary.
-    (input): input is ReadonlyArray<S["Encoded"]> =>
-      globalThis.Array.isArray(input) && input.every(isChild),
-    { kind: "array", item: placement },
-  );
+  const raw = Schema.Array(Schema.toEncoded(item)).annotate(
+    placementAnnotations({ kind: "array", item: placement }),
+  ) as Schema.Codec<ReadonlyArray<S["Encoded"]>, ReadonlyArray<S["Encoded"]>>;
   return orderedCollection(raw, guardProduct(Schema.Array(guardDescent(item))));
 };

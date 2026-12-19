@@ -1,9 +1,7 @@
 import type * as SchemaIssue from "effect/SchemaIssue";
 
-/** A position in the XML source that produced a schema issue. */
+/** A one-based line/column position in the XML source that produced a schema issue. */
 export interface XmlLocation {
-  readonly source?: string;
-  readonly start: number;
   readonly line: number;
   readonly column: number;
 }

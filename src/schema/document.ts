@@ -4,103 +4,81 @@ import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import { Declaration } from "../ast/declaration.ts";
-import { Document as AstDocument } from "../ast/document.ts";
-import { isElement } from "../ast/element.ts";
-import { CurrentEncodeState, withXmlDecodeState, xmlEncodeState } from "./context.ts";
+import {
+  decodeDocumentBytes,
+  decodeDocumentString,
+  validateParseOptions,
+  type ParseDocumentOptions,
+} from "../encoding/bridge.ts";
+import { isXmlElement, type XmlElement } from "../encoding/element.ts";
+import {
+  emitDocumentBytes,
+  emitDocumentString,
+  type DeclarationOptions,
+  type EmitOptions,
+  type NamespaceBindingOption,
+} from "../encoding/emit.ts";
+import {
+  CurrentDecodeState,
+  CurrentEncodeState,
+  withXmlDecodeState,
+  xmlEncodeState,
+} from "./context.ts";
 import { delegateRequired } from "./delegate.ts";
-import { documentNodeWithinDocument, type DocumentNodeOptions } from "./document-node.ts";
-import type { DocumentRoot } from "./metadata.ts";
+import { encoded, encodedString, type DocumentRoot } from "./metadata.ts";
 
-export interface DeclarationOptions {
-  readonly version: "1.0" | "1.1";
-  readonly encoding?: string;
-  readonly standalone?: "yes" | "no";
-}
+export type { DeclarationOptions, NamespaceBindingOption };
 
-export interface DocumentOptions extends DocumentNodeOptions {
+export interface DocumentOptions extends ParseDocumentOptions, EmitOptions {
+  /** Sort encoded attributes alphabetically by struct key. Defaults to `false` (declaration order). */
   readonly sortKeys?: boolean;
-  readonly declaration?: DeclarationOptions;
 }
 
-const invalidOptions = <Input>(
-  message: string,
-  input: Input,
-  options: import("effect/SchemaAST").ParseOptions,
-) => Effect.fail(new SchemaIssue.InvalidValue({ message }, input, options));
+const isUint8Array = (
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- This is the Schema.declare Uint8Array boundary.
+  input: unknown,
+): input is Uint8Array => input instanceof Uint8Array;
 
-const declarationFromOptions = (
-  documentOptions: DocumentOptions,
+const validateDocumentOptions = (
+  options: DocumentOptions,
   parseOptions: import("effect/SchemaAST").ParseOptions,
 ) => {
-  const input: unknown = documentOptions;
-  if (!Predicate.isObject(input)) {
-    return invalidOptions("XML document options must be an object", input, parseOptions);
-  }
-  const declaration = Predicate.hasProperty(input, "declaration") ? input.declaration : undefined;
-  if (declaration === undefined) return Effect.void;
-  if (!Predicate.isObject(declaration)) {
-    return invalidOptions("XML declaration options must be an object", declaration, parseOptions);
-  }
-
-  const version = Predicate.hasProperty(declaration, "version") ? declaration.version : undefined;
-  if (version !== "1.0" && version !== "1.1") {
-    return invalidOptions('XML declaration version must be "1.0" or "1.1"', version, parseOptions);
-  }
-  const encoding = Predicate.hasProperty(declaration, "encoding")
-    ? declaration.encoding
-    : undefined;
-  if (encoding !== undefined && !Predicate.isString(encoding)) {
-    return invalidOptions("XML declaration encoding must be a string", encoding, parseOptions);
-  }
-  const standalone = Predicate.hasProperty(declaration, "standalone")
-    ? declaration.standalone
-    : undefined;
-  if (standalone !== undefined && standalone !== "yes" && standalone !== "no") {
-    return invalidOptions(
-      'XML declaration standalone must be "yes" or "no"',
-      standalone,
-      parseOptions,
-    );
-  }
-
-  if (encoding === undefined) {
-    return Effect.succeed(
-      standalone === undefined
-        ? new Declaration({ version })
-        : new Declaration({ version, standalone }),
-    );
-  }
-  return Effect.succeed(
-    standalone === undefined
-      ? new Declaration({ version, encoding })
-      : new Declaration({ version, encoding, standalone }),
-  );
-};
-
-const documentVersion = (options: DocumentOptions) => {
   const input: unknown = options;
-  if (!Predicate.isObject(input) || !Predicate.hasProperty(input, "declaration")) return "1.0";
-  const declaration = input.declaration;
-  return Predicate.isObject(declaration) &&
-    Predicate.hasProperty(declaration, "version") &&
-    declaration.version === "1.1"
-    ? "1.1"
-    : "1.0";
+  if (!Predicate.isObject(input)) {
+    return Effect.fail(
+      new SchemaIssue.InvalidValue(
+        { message: "XML document options must be an object" },
+        input,
+        parseOptions,
+      ),
+    );
+  }
+  return validateParseOptions(options, input, parseOptions);
 };
 
-/** Maps one typed root element to a complete XML document string. */
+/** Maps one typed root element codec to a complete XML 1.0 document string. */
 export const Document = <S extends DocumentRoot>(
   root: S,
   options: DocumentOptions = {},
 ): Schema.Codec<S["Type"], string, S["DecodingServices"], S["EncodingServices"]> => {
-  const codec = documentNodeWithinDocument(options).pipe(
+  const source = encodedString({ kind: "document" });
+  const codec = source.pipe(
     Schema.decodeTo(
       root,
-      SchemaTransformation.transformEffect({
-        decode: (document) => Effect.succeed(document.root),
+      SchemaTransformation.transformEffect<XmlElement, string>({
+        decode: (xml, parseOptions) =>
+          Effect.flatMap(CurrentDecodeState, (state) =>
+            Effect.map(decodeDocumentString(xml, options, parseOptions), (parsed) => {
+              if (state !== undefined) {
+                state.positions = parsed.positions;
+                state.root = parsed.root;
+                state.sourceRoot = parsed.root;
+              }
+              return parsed.root;
+            }),
+          ),
         encode: (element, parseOptions) => {
-          if (!isElement(element)) {
+          if (!isXmlElement(element)) {
             return Effect.fail(
               new SchemaIssue.InvalidValue(
                 { message: "Expected one encoded XML document root element" },
@@ -109,11 +87,8 @@ export const Document = <S extends DocumentRoot>(
               ),
             );
           }
-          const fields = { prolog: [], root: element, epilog: [] };
-          return Effect.mapEager(declarationFromOptions(options, parseOptions), (declaration) =>
-            declaration === undefined
-              ? new AstDocument(fields)
-              : new AstDocument({ ...fields, declaration }),
+          return Effect.flatMap(CurrentEncodeState, (state) =>
+            emitDocumentString(element, state, options, parseOptions),
           );
         },
       }),
@@ -122,15 +97,70 @@ export const Document = <S extends DocumentRoot>(
 
   return delegateRequired(
     codec,
-    (effect) => withXmlDecodeState(effect, true),
+    (effect, parseOptions) =>
+      withXmlDecodeState(
+        Effect.flatMapEager(validateDocumentOptions(options, parseOptions), () => effect),
+        true,
+      ),
     (effect, parseOptions) =>
       Effect.suspend(() =>
-        Effect.flatMapEager(declarationFromOptions(options, parseOptions), () =>
-          Effect.provideService(
-            effect,
-            CurrentEncodeState,
-            xmlEncodeState(options, documentVersion(options)),
+        Effect.flatMapEager(validateDocumentOptions(options, parseOptions), () =>
+          Effect.provideService(effect, CurrentEncodeState, xmlEncodeState(options)),
+        ),
+      ),
+  );
+};
+
+/** Maps one typed root element codec to complete UTF-8 XML 1.0 bytes. */
+export const DocumentBytes = <S extends DocumentRoot>(
+  root: S,
+  options: DocumentOptions = {},
+): Schema.Codec<S["Type"], Uint8Array, S["DecodingServices"], S["EncodingServices"]> => {
+  const source = encoded(isUint8Array, { kind: "document" });
+  const codec = source.pipe(
+    Schema.decodeTo(
+      root,
+      SchemaTransformation.transformEffect<XmlElement, Uint8Array>({
+        decode: (bytes, parseOptions) =>
+          Effect.flatMap(CurrentDecodeState, (state) =>
+            Effect.map(decodeDocumentBytes(bytes, options, parseOptions), (parsed) => {
+              if (state !== undefined) {
+                state.positions = parsed.positions;
+                state.root = parsed.root;
+                state.sourceRoot = parsed.root;
+              }
+              return parsed.root;
+            }),
           ),
+        encode: (element, parseOptions) => {
+          if (!isXmlElement(element)) {
+            return Effect.fail(
+              new SchemaIssue.InvalidValue(
+                { message: "Expected one encoded XML document root element" },
+                element,
+                parseOptions,
+              ),
+            );
+          }
+          return Effect.flatMap(CurrentEncodeState, (state) =>
+            emitDocumentBytes(element, state, options, parseOptions),
+          );
+        },
+      }),
+    ),
+  );
+
+  return delegateRequired(
+    codec,
+    (effect, parseOptions) =>
+      withXmlDecodeState(
+        Effect.flatMapEager(validateDocumentOptions(options, parseOptions), () => effect),
+        true,
+      ),
+    (effect, parseOptions) =>
+      Effect.suspend(() =>
+        Effect.flatMapEager(validateDocumentOptions(options, parseOptions), () =>
+          Effect.provideService(effect, CurrentEncodeState, xmlEncodeState(options)),
         ),
       ),
   );

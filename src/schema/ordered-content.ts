@@ -1,31 +1,23 @@
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as SchemaAST from "effect/SchemaAST";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import type { Child } from "../ast/element.ts";
-import { CData, isCData, isText, Text } from "../ast/text.ts";
-import { CurrentDecodeState, type DecodeState } from "./context.ts";
+import type { XmlChild } from "../encoding/element.ts";
 import { failIssues } from "./issue.ts";
 
-const mergedText = (first: Text, value: string) =>
-  first.span === undefined ? new Text({ value }) : new Text({ value, span: first.span });
-
-const mergedCData = (first: CData, value: string) =>
-  first.span === undefined ? new CData({ value }) : new CData({ value, span: first.span });
-
-/** Canonicalizes adjacent ordinary Text and adjacent CData as separate node-kind runs. */
+/** Canonicalizes adjacent text strings into single runs. */
 export const canonicalizeOrderedChildren = (
-  children: ReadonlyArray<Child>,
-  state?: DecodeState,
-): ReadonlyArray<Child> => {
-  let output: Array<Child> | undefined;
+  children: ReadonlyArray<XmlChild>,
+): ReadonlyArray<XmlChild> => {
+  let output: Array<XmlChild> | undefined;
 
   for (let index = 1; index < children.length; index++) {
     const previous = children[index - 1]!;
     const child = children[index]!;
-    if ((isText(previous) && isText(child)) || (isCData(previous) && isCData(child))) {
+    if (Predicate.isString(previous) && Predicate.isString(child)) {
       output = children.slice(0, index);
       break;
     }
@@ -35,16 +27,8 @@ export const canonicalizeOrderedChildren = (
   for (let index = output.length; index < children.length; index++) {
     const child = children[index]!;
     const previous = output[output.length - 1];
-    if (previous !== undefined && isText(previous) && isText(child)) {
-      const merged = mergedText(previous, previous.value + child.value);
-      const location = state?.positions.get(previous) ?? state?.positions.get(child);
-      if (location !== undefined) state?.positions.set(merged, location);
-      output[output.length - 1] = merged;
-    } else if (previous !== undefined && isCData(previous) && isCData(child)) {
-      const merged = mergedCData(previous, previous.value + child.value);
-      const location = state?.positions.get(previous) ?? state?.positions.get(child);
-      if (location !== undefined) state?.positions.set(merged, location);
-      output[output.length - 1] = merged;
+    if (Predicate.isString(previous) && Predicate.isString(child)) {
+      output[output.length - 1] = previous + child;
     } else {
       output.push(child);
     }
@@ -52,8 +36,8 @@ export const canonicalizeOrderedChildren = (
   return output;
 };
 
-/** Rejects typed node boundaries that XML parsing cannot recover after serialization. */
-export const validateOrderedChildren = <Children extends ReadonlyArray<Child>>(
+/** Rejects typed child boundaries that XML parsing cannot recover after serialization. */
+export const validateOrderedChildren = <Children extends ReadonlyArray<XmlChild>>(
   children: Children,
   ast: SchemaAST.AST,
   options: SchemaAST.ParseOptions,
@@ -62,12 +46,10 @@ export const validateOrderedChildren = <Children extends ReadonlyArray<Child>>(
   for (let index = 0; index < children.length; index++) {
     const child = children[index]!;
     let message: string | undefined;
-    if (isText(child) && child.value.length === 0) {
+    if (Predicate.isString(child) && child.length === 0) {
       message = "An empty ordered XML Text item has no recoverable parsed representation";
-    } else if (index > 0 && isText(child) && isText(children[index - 1])) {
+    } else if (index > 0 && Predicate.isString(child) && Predicate.isString(children[index - 1])) {
       message = "Adjacent ordered XML Text items have no recoverable parsed boundary";
-    } else if (index > 0 && isCData(child) && isCData(children[index - 1])) {
-      message = "Adjacent ordered XML CData items have no recoverable parsed boundary";
     }
     if (message !== undefined) {
       issues.push(
@@ -82,7 +64,7 @@ export const validateOrderedChildren = <Children extends ReadonlyArray<Child>>(
 
 /** Applies the shared canonicalization and validation boundary for ordered collections. */
 export const orderedCollection = <
-  S extends Schema.Constraint & { readonly Encoded: ReadonlyArray<Child> },
+  S extends Schema.Constraint & { readonly Encoded: ReadonlyArray<XmlChild> },
 >(
   raw: Schema.Codec<S["Encoded"], S["Encoded"]>,
   target: S,
@@ -91,11 +73,7 @@ export const orderedCollection = <
     Schema.decodeTo(
       target,
       SchemaTransformation.transformEffect<S["Encoded"], S["Encoded"]>({
-        decode: (children) =>
-          Effect.map(
-            CurrentDecodeState,
-            (state) => canonicalizeOrderedChildren(children, state) as S["Encoded"],
-          ),
+        decode: (children) => Effect.succeed(canonicalizeOrderedChildren(children) as S["Encoded"]),
         encode: (children, options) => validateOrderedChildren(children, raw.ast, options),
       }),
     ),

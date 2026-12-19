@@ -3,16 +3,10 @@ import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import type * as SchemaIssue from "effect/SchemaIssue";
 
-import type { Attribute } from "../ast/attribute.ts";
-import { isElement, type Child, type Element } from "../ast/element.ts";
-import type { Fragment } from "../ast/fragment.ts";
-import type { Node } from "../ast/node.ts";
-import type { NamespaceContext } from "../namespace/context.ts";
-import { xmlNamespace } from "../namespace/validation.ts";
-import type { ResolvedCodecName } from "./codec-name.ts";
-import type { ElementContent, PlacementToken } from "./metadata.ts";
+import { isXmlElement, type XmlChild, type XmlElement } from "../encoding/element.ts";
+import { resolvedCodecName, type CodecName, type ResolvedCodecName } from "./codec-name.ts";
+import type { EncodedAttribute, PlacementToken } from "./metadata.ts";
 import { associateSource, sourceForIssue, type XmlLocation } from "./provenance.ts";
-import type { Rest } from "./rest.ts";
 
 export interface PlacementBindingsState {
   readonly parent?: PlacementBindingsState;
@@ -34,6 +28,13 @@ export const resolvePlacementName = (initial: PlacementBindingsState, token: Pla
   return undefined;
 };
 
+export const placementNameEffect = (explicitName: CodecName, token: PlacementToken) => {
+  const ownName = resolvedCodecName(explicitName);
+  return ownName === undefined
+    ? Effect.map(PlacementBindings, (scope) => resolvePlacementName(scope, token))
+    : Effect.succeed(ownName);
+};
+
 export interface StructDecodeIssuesState {
   readonly issues: Array<SchemaIssue.Issue>;
   input?: unknown;
@@ -44,49 +45,18 @@ export const CurrentStructDecodeIssues = Context.Reference<StructDecodeIssuesSta
   { defaultValue: () => undefined },
 );
 
-export type ProjectedNode = Node | ReadonlyArray<Node>;
-export type DecodeRoot = Fragment | Child | ReadonlyArray<Child>;
-
-/** One parent-linked namespace declaration delta in an active XML decode. */
-export interface XmlNamespaceScope {
-  readonly parent?: XmlNamespaceScope;
-  readonly bindings: ReadonlyArray<{
-    readonly prefix?: string;
-    readonly namespaceUri: string;
-  }>;
-}
+export type ProjectedNode = XmlChild | ReadonlyArray<XmlChild>;
 
 export interface DecodeState {
-  positions: WeakMap<Node, XmlLocation>;
-  readonly projections: WeakMap<Element, ReadonlyMap<PropertyKey, ProjectedNode>>;
-  /** False-nil source elements mapped to the views used only for schema projection. */
-  projectionAliases?: WeakMap<Element, Element>;
-  namespaceSnapshots?: WeakMap<XmlNamespaceScope, NamespaceContext>;
-  namespaceRoot?: XmlNamespaceScope;
-  root?: DecodeRoot;
-  sourceRoot?: Node;
+  positions: WeakMap<XmlElement, XmlLocation>;
+  readonly projections: WeakMap<XmlElement, ReadonlyMap<PropertyKey, ProjectedNode>>;
+  /** False-nil source elements mapped to projected views used for schema traversal. */
+  projectionAliases?: WeakMap<XmlElement, XmlElement>;
+  root?: XmlElement;
+  sourceRoot?: XmlElement;
 }
 
-/** Starts a linked scope chain from a fragment's validated inherited bindings. */
-export const rootXmlNamespaceScope = (inherited?: NamespaceContext): XmlNamespaceScope => ({
-  bindings: inherited?.bindings ?? [],
-});
-
-/** Sets the inherited root scope without walking any element content. */
-export const initializeXmlNamespaceScopes = (
-  state: DecodeState | undefined,
-  inherited?: NamespaceContext,
-) => {
-  const root = rootXmlNamespaceScope(inherited);
-  if (state !== undefined) {
-    state.namespaceRoot = root;
-    state.namespaceSnapshots ??= new WeakMap();
-  }
-  return root;
-};
-
 export interface XmlElementDecodeContext {
-  readonly scope: XmlNamespaceScope;
   readonly preservesSpace: boolean;
 }
 
@@ -95,60 +65,64 @@ export const CurrentXmlElementDecodeContext = Context.Reference<
   XmlElementDecodeContext | undefined
 >("effect-xml/schema/CurrentXmlElementDecodeContext", { defaultValue: () => undefined });
 
-/** Enters one element occurrence without using node identity as its context cache key. */
+/** Enters one element occurrence, propagating `xml:space`. */
 export const enterXmlElementDecodeContext = (
-  state: DecodeState | undefined,
-  element: Element,
+  element: XmlElement,
   parent?: XmlElementDecodeContext,
 ): XmlElementDecodeContext => {
-  const scope: XmlNamespaceScope = {
-    parent: parent?.scope ?? state?.namespaceRoot ?? rootXmlNamespaceScope(),
-    bindings: element.namespaceDeclarations,
-  };
-  const control = element.attributes.find(isXmlSpaceAttribute);
+  const control = Object.hasOwn(element.attributes, "xml:space")
+    ? element.attributes["xml:space"]
+    : undefined;
   let preservesSpace = parent?.preservesSpace ?? false;
-  if (control?.value === "preserve") preservesSpace = true;
-  else if (control?.value === "default") preservesSpace = false;
-
-  return { scope, preservesSpace };
+  if (control === "preserve") preservesSpace = true;
+  else if (control === "default") preservesSpace = false;
+  return { preservesSpace };
 };
 
-const isNodeArray = (value: Node | ReadonlyArray<Node>): value is ReadonlyArray<Node> =>
+const isChildArray = (value: ProjectedNode): value is ReadonlyArray<XmlChild> =>
   globalThis.Array.isArray(value);
 
-/** Resolves a standard Effect issue path against the real parsed XML nodes. */
-const locationAt = (state: DecodeState, path: ReadonlyArray<PropertyKey>) => {
-  let current: Node | ReadonlyArray<Node> | undefined = state.root;
+/** Resolves an issue path starting from an explicit element and branch-local projection map. */
+export const locationFromProjection = (
+  state: DecodeState,
+  start: XmlElement | undefined,
+  initialProjection: ReadonlyMap<PropertyKey, ProjectedNode> | undefined,
+  path: ReadonlyArray<PropertyKey>,
+): XmlLocation | undefined => {
+  let current: ProjectedNode | undefined = start;
   let nearest =
-    current === undefined || isNodeArray(current) ? undefined : state.positions.get(current);
+    current !== undefined && isXmlElement(current) ? state.positions.get(current) : undefined;
+  let first = true;
 
   for (const key of path) {
     if (current === undefined) break;
-    let next: Node | ReadonlyArray<Node> | undefined;
-    if (isNodeArray(current)) {
+    let next: ProjectedNode | undefined;
+    if (isChildArray(current)) {
       next = Predicate.isNumber(key) ? current[key] : undefined;
-    } else if (Predicate.isTagged(current, "Fragment")) {
-      if (key === "children") next = current.children;
-      else next = Predicate.isNumber(key) ? current.children[key] : undefined;
-    } else if (isElement(current)) {
-      let projection: Element = current;
-      const seen = new Set<Element>();
-      while (!seen.has(projection)) {
-        seen.add(projection);
-        const alias = state.projectionAliases?.get(projection);
-        if (alias === undefined) break;
-        projection = alias;
+    } else if (isXmlElement(current)) {
+      if (first && initialProjection !== undefined) {
+        next = initialProjection.get(key);
+      } else {
+        let projection: XmlElement = current;
+        const seen = new Set<XmlElement>();
+        while (!seen.has(projection)) {
+          seen.add(projection);
+          const alias = state.projectionAliases?.get(projection);
+          if (alias === undefined) break;
+          projection = alias;
+        }
+        next = state.projections.get(projection)?.get(key);
       }
-      next = state.projections.get(projection)?.get(key);
     } else {
       break;
     }
+    first = false;
     if (next === undefined) break;
     current = next;
-    if (!isNodeArray(current)) nearest = state.positions.get(current) ?? nearest;
+    if (isXmlElement(current)) nearest = state.positions.get(current) ?? nearest;
   }
 
-  if (current !== undefined && !isNodeArray(current)) {
+  if (current !== undefined && isXmlElement(current)) {
     const location = state.positions.get(current);
     if (location !== undefined) return location;
   }
@@ -157,7 +131,11 @@ const locationAt = (state: DecodeState, path: ReadonlyArray<PropertyKey>) => {
   );
 };
 
-/** Runs one document or fragment decode with private location/projection state. */
+/** Resolves a standard Effect issue path against parsed `EncodingXml.Element` nodes. */
+const locationAt = (state: DecodeState, path: ReadonlyArray<PropertyKey>) =>
+  locationFromProjection(state, state.root, undefined, path);
+
+/** Runs one document decode with private location/projection state. */
 export const withXmlDecodeState = <A, R>(
   effect: Effect.Effect<A, SchemaIssue.Issue, R>,
   isolated = false,
@@ -168,8 +146,6 @@ export const withXmlDecodeState = <A, R>(
       positions: new WeakMap(),
       projections: new WeakMap(),
       projectionAliases: new WeakMap(),
-      namespaceSnapshots: new WeakMap(),
-      namespaceRoot: rootXmlNamespaceScope(),
     };
     return Effect.provideService(
       Effect.mapError(effect, (issue) => {
@@ -186,8 +162,8 @@ export const withXmlDecodeState = <A, R>(
 /** Registers a projection-only element alias while retaining original source locations. */
 export const registerProjectionAlias = (
   state: DecodeState | undefined,
-  source: Element,
-  projected: Element,
+  source: XmlElement,
+  projected: XmlElement,
 ) => {
   if (state === undefined) return;
   state.projectionAliases ??= new WeakMap();
@@ -197,110 +173,33 @@ export const registerProjectionAlias = (
   if (location !== undefined) state.positions.set(projected, location);
 };
 
-/** Recognizes the namespace-resolved xml:space control attribute. */
-export const isXmlSpaceAttribute = (attribute: Attribute) =>
-  attribute.name.localName === "space" && attribute.name.namespaceUri === xmlNamespace;
-
 export const CurrentDecodeState = Context.Reference<DecodeState | undefined>(
   "effect-xml/schema/CurrentDecodeState",
   { defaultValue: () => undefined },
 );
 
+export interface EncodedElementMeta {
+  readonly name: ResolvedCodecName;
+  readonly attributes: ReadonlyArray<EncodedAttribute>;
+}
+
 export interface EncodeState {
-  readonly structured: WeakSet<Element>;
-  readonly typed: WeakSet<Element>;
   readonly sortKeys: boolean;
-  readonly version: "1.0" | "1.1";
-  /** Raw Rest attributes whose lexical prefixes must remain fixed on typed owners. */
-  rawAttributes?: WeakSet<Attribute>;
-  /** Effective Rest namespace snapshots restored before typed name allocation. */
-  restNamespaces?: WeakMap<Element, NamespaceContext>;
-  /** Rest values awaiting attachment to the final typed owner element. */
-  encodedRest?: WeakMap<ElementContent, Rest>;
+  readonly elements: WeakMap<XmlElement, EncodedElementMeta>;
 }
 
 interface XmlEncodeOptions {
   readonly sortKeys?: boolean;
 }
 
-/** Creates the encode state shared by typed document and fragment boundaries. */
-export const xmlEncodeState = (options: XmlEncodeOptions, version: "1.0" | "1.1"): EncodeState => ({
-  structured: new WeakSet(),
-  typed: new WeakSet(),
+/** Creates the encode state shared by typed document boundaries. */
+export const xmlEncodeState = (options: XmlEncodeOptions): EncodeState => ({
   sortKeys:
-    !Predicate.isObject(options) ||
-    !Predicate.hasProperty(options, "sortKeys") ||
-    options.sortKeys !== false,
-  version,
+    Predicate.isObject(options) &&
+    Predicate.hasProperty(options, "sortKeys") &&
+    options.sortKeys === true,
+  elements: new WeakMap(),
 });
-
-interface XmlSerializerMetadata {
-  readonly structured: WeakSet<Element>;
-  readonly typed: WeakSet<Element>;
-  rawAttributes?: WeakSet<Attribute>;
-  restNamespaces?: WeakMap<Element, NamespaceContext>;
-}
-
-/** Adds active typed-node metadata only to an internal serializer options copy. */
-export const xmlSerializerOptions = <Options>(
-  options: Options,
-  state: EncodeState | undefined,
-  shareCurrentState: boolean,
-): Options => {
-  if (!shareCurrentState || !Predicate.isObject(options)) return options;
-
-  const metadata: XmlSerializerMetadata = {
-    structured: state?.structured ?? new WeakSet(),
-    typed: state?.typed ?? new WeakSet(),
-  };
-  if (state?.rawAttributes !== undefined) metadata.rawAttributes = state.rawAttributes;
-  if (state?.restNamespaces !== undefined) metadata.restNamespaces = state.restNamespaces;
-  return { ...options, ...metadata };
-};
-
-/** Marks raw Rest attributes without requiring every existing encode-state caller to initialize it. */
-export const registerRawRestAttributes = (
-  state: EncodeState | undefined,
-  attributes: ReadonlyArray<Attribute>,
-) => {
-  if (state === undefined || attributes.length === 0) return;
-  state.rawAttributes ??= new WeakSet();
-  for (const attribute of attributes) state.rawAttributes.add(attribute);
-};
-
-/** Associates a typed owning element with the effective Rest scope it must restore. */
-export const registerRestNamespaceSnapshot = (
-  state: EncodeState | undefined,
-  element: Element,
-  namespaces: NamespaceContext,
-) => {
-  if (state === undefined) return;
-  state.restNamespaces ??= new WeakMap();
-  state.restNamespaces.set(element, namespaces);
-};
-
-/** Carries Rest metadata across the ordinary Struct-to-Element encoded parent value. */
-export const registerEncodedRest = (
-  state: EncodeState | undefined,
-  content: ElementContent,
-  rest: Rest,
-) => {
-  if (state === undefined) return;
-  state.encodedRest ??= new WeakMap();
-  state.encodedRest.set(content, rest);
-};
-
-/** Attaches pending Rest writer metadata to its final typed owner. */
-export const attachEncodedRest = (
-  state: EncodeState | undefined,
-  content: ElementContent,
-  element: Element,
-) => {
-  const rest = state?.encodedRest?.get(content);
-  if (rest === undefined) return;
-  registerRawRestAttributes(state, rest.attributes);
-  registerRestNamespaceSnapshot(state, element, rest.namespaces);
-};
 
 export const CurrentEncodeState = Context.Reference<EncodeState | undefined>(
   "effect-xml/schema/CurrentEncodeState",

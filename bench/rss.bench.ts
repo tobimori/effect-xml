@@ -1,4 +1,5 @@
-import { Schema } from "effect";
+import { Effect, Schema, Stream } from "effect";
+import { Xml as EncodingXml } from "effect/encoding";
 import { describe, expect, test } from "vitest";
 
 import * as Xml from "../src/xml.ts";
@@ -25,7 +26,6 @@ const Rss = Xml.Document(
       ),
     }),
   ),
-  { pretty: false },
 );
 
 const source = `<rss version="2.0"><channel><title>News &amp; updates</title>${Array.from(
@@ -38,21 +38,13 @@ const source = `<rss version="2.0"><channel><title>News &amp; updates</title>${A
     "</item>",
 ).join("")}</channel></rss>`;
 
-const Raw = Xml.DocumentNode({ pretty: false });
-
-const decodeRaw = Schema.decodeSync(Raw);
-const encodeRaw = Schema.encodeSync(Raw);
-
 const decodeRss = Schema.decodeSync(Rss);
 const encodeRss = Schema.encodeSync(Rss);
 
-const raw = decodeRaw(source);
 const feed = decodeRss(source);
 
-expect(raw.root.name.localName).toBe("rss");
 expect(feed.channel.title).toBe("News & updates");
 expect(feed.channel.items).toHaveLength(10000);
-expect(decodeRss(encodeRaw(raw))).toEqual(feed);
 expect(decodeRss(encodeRss(feed))).toEqual(feed);
 
 const runOptions = {
@@ -63,25 +55,21 @@ const runOptions = {
 };
 
 describe("public RSS codecs with 10,000 items", () => {
-  test("parse to raw AST", async ({ bench }) => {
-    let result = raw;
+  test("effect/encoding Xml raw elements", async ({ bench }) => {
+    let count = 0;
 
-    await bench("parse", () => {
-      result = decodeRaw(source);
+    await bench("effect/encoding elements", () => {
+      const items = Effect.runSync(
+        Stream.make(source).pipe(
+          Stream.pipeThroughChannel(EncodingXml.decodeString({ namespaces: "strict" })),
+          Stream.pipeThroughChannel(EncodingXml.elements(["rss", "channel", "item"])),
+          Stream.runCollect,
+        ),
+      );
+      count = items.length;
     }).run(runOptions);
 
-    expect(result.root.name.localName).toBe("rss");
-    expect(result.root.children).toHaveLength(1);
-  });
-
-  test("serialize raw AST", async ({ bench }) => {
-    let result = "";
-
-    await bench("serialize", () => {
-      result = encodeRaw(raw);
-    }).run(runOptions);
-
-    expect(decodeRss(result)).toEqual(feed);
+    expect(count).toBe(10000);
   });
 
   test("typed decode and encode", async ({ bench }) => {

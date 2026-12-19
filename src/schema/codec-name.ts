@@ -1,5 +1,6 @@
 import * as Predicate from "effect/Predicate";
 
+import { isNcName } from "../internal/xml-char.ts";
 import type { Name } from "../namespace/name.ts";
 
 /** Private name shape retained in placement metadata until a Struct supplies a local name. */
@@ -20,12 +21,19 @@ interface MutableCodecName {
   prefix?: string;
 }
 
-/** Copies a public name input over optional private namespace defaults. */
+/** Copies a public name input over optional private namespace defaults, validating string NCNames. */
 export const codecNameFrom = (
   input: string | Name | undefined,
   defaults: CodecName = {},
 ): CodecName => {
-  if (Predicate.isString(input)) return { ...defaults, localName: input };
+  if (Predicate.isString(input)) {
+    if (!isNcName(input)) {
+      throw new Error(
+        `XML local name ${JSON.stringify(input)} must be an NCName; use Xml.Namespace or Xml.Name for qualified names`,
+      );
+    }
+    return { ...defaults, localName: input };
+  }
   if (input === undefined) return { ...defaults };
   const fields: MutableCodecName = { localName: input.localName };
   if (input.namespaceUri !== undefined) fields.namespaceUri = input.namespaceUri;
@@ -48,6 +56,10 @@ export const hasExpandedName = (
   actual: { readonly localName: string; readonly namespaceUri?: string },
   expected: ResolvedCodecName,
 ) => actual.localName === expected.localName && actual.namespaceUri === expected.namespaceUri;
+
+/** Stable expanded-name lookup key for dispatch tables. */
+export const expandedNameKey = (namespaceUri: string | undefined, localName: string) =>
+  `${namespaceUri ?? ""}\0${localName}`;
 
 /** Keeps existing unnamespaced diagnostics while making namespaced expectations unambiguous. */
 export const codecNameLabel = (name: ResolvedCodecName) =>

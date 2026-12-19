@@ -1,7 +1,6 @@
+import type * as EncodingXml from "effect/encoding";
 import * as Schema from "effect/Schema";
 
-import type { Attribute as AttributeNode } from "../ast/attribute.ts";
-import type { Element as ElementNode } from "../ast/element.ts";
 import { attributeWithNameDefaults } from "../schema/attribute.ts";
 import { elementWithNameDefaults, type ElementContentInput } from "../schema/element.ts";
 import { validateBinding, xmlnsNamespace } from "./validation.ts";
@@ -26,21 +25,21 @@ const NamespaceFields = Schema.Struct({
 export interface NamespaceElement {
   <S extends Schema.Constraint>(
     content: ElementContentInput<S>,
-  ): Schema.Codec<S["Type"], ElementNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], EncodingXml.Xml.Element, S["DecodingServices"], S["EncodingServices"]>;
   <S extends Schema.Constraint>(
     localName: string,
     content: ElementContentInput<S>,
-  ): Schema.Codec<S["Type"], ElementNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], EncodingXml.Xml.Element, S["DecodingServices"], S["EncodingServices"]>;
 }
 
 export interface NamespaceAttribute {
   <S extends Schema.Constraint>(
     schema: S,
-  ): Schema.Codec<S["Type"], AttributeNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], string, S["DecodingServices"], S["EncodingServices"]>;
   <S extends Schema.Constraint>(
     localName: string,
     schema: S,
-  ): Schema.Codec<S["Type"], AttributeNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], string, S["DecodingServices"], S["EncodingServices"]>;
 }
 
 /** A validated namespace's lightweight typed-codec constructors. */
@@ -66,22 +65,22 @@ export const Namespace = (
 
   function Element<S extends Schema.Constraint>(
     content: ElementContentInput<S>,
-  ): Schema.Codec<S["Type"], ElementNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], EncodingXml.Xml.Element, S["DecodingServices"], S["EncodingServices"]>;
   function Element<S extends Schema.Constraint>(
     localName: string,
     content: ElementContentInput<S>,
-  ): Schema.Codec<S["Type"], ElementNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], EncodingXml.Xml.Element, S["DecodingServices"], S["EncodingServices"]>;
   function Element<S extends Schema.Constraint>(nameOrContent: string | S, maybeContent?: S) {
     return elementWithNameDefaults(defaults, nameOrContent, maybeContent);
   }
 
   function Attribute<S extends Schema.Constraint>(
     schema: S,
-  ): Schema.Codec<S["Type"], AttributeNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], string, S["DecodingServices"], S["EncodingServices"]>;
   function Attribute<S extends Schema.Constraint>(
     localName: string,
     schema: S,
-  ): Schema.Codec<S["Type"], AttributeNode, S["DecodingServices"], S["EncodingServices"]>;
+  ): Schema.Codec<S["Type"], string, S["DecodingServices"], S["EncodingServices"]>;
   function Attribute<S extends Schema.Constraint>(nameOrSchema: string | S, maybeSchema?: S) {
     return attributeWithNameDefaults(defaults, nameOrSchema, maybeSchema);
   }

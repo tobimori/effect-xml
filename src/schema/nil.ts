@@ -4,53 +4,58 @@ import type * as SchemaAST from "effect/SchemaAST";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import { Attribute, isAttribute } from "../ast/attribute.ts";
-import { isComment } from "../ast/comment.ts";
-import { Element as ElementNode, isElement, type Child } from "../ast/element.ts";
-import { Name as AstName } from "../ast/name.ts";
-import { isProcessingInstruction } from "../ast/processing-instruction.ts";
-import { isCData, isText } from "../ast/text.ts";
 import {
-  CurrentDecodeState,
-  CurrentEncodeState,
-  isXmlSpaceAttribute,
-  PlacementBindings,
-  registerProjectionAlias,
-  resolvePlacementName,
-} from "./context.ts";
+  elementExpandedName,
+  findAttribute,
+  formatQualifiedName,
+  isNamespaceDeclarationKey,
+  isXmlElement,
+  isXmlSpaceAttributeKey,
+  type XmlChild,
+  type XmlElement,
+} from "../encoding/element.ts";
+import { resolveElementTree } from "../encoding/emit.ts";
 import {
   codecNameLabel,
   hasExpandedName,
   resolvedCodecName,
   type ResolvedCodecName,
 } from "./codec-name.ts";
+import {
+  CurrentDecodeState,
+  CurrentEncodeState,
+  PlacementBindings,
+  registerProjectionAlias,
+  resolvePlacementName,
+  xmlEncodeState,
+} from "./context.ts";
+import { delegateRequired } from "./delegate.ts";
 import { failIssues } from "./issue.ts";
 import { encoded, getPlacement, type Encodes } from "./metadata.ts";
 import { associateSource } from "./provenance.ts";
 
 const xsiNamespace = "http://www.w3.org/2001/XMLSchema-instance";
 
-const isNilAttribute = (attribute: Attribute) =>
-  attribute.name.localName === "nil" && attribute.name.namespaceUri === xsiNamespace;
+const nilAttrName: ResolvedCodecName = {
+  localName: "nil",
+  namespaceUri: xsiNamespace,
+  prefix: "xsi",
+};
 
 const issueAt = <Input>(
   message: string,
   input: Input,
   options: SchemaAST.ParseOptions,
-  node: Attribute | Child | ElementNode,
+  node: XmlElement,
 ) =>
   Effect.map(CurrentDecodeState, (state) => {
     const issue = new SchemaIssue.InvalidValue({ message }, input, options);
     const location = state?.positions.get(node);
-    return location === undefined
-      ? issue
-      : associateSource(issue, {
-          location: () => location,
-        });
+    return location === undefined ? issue : associateSource(issue, { location: () => location });
   });
 
 const checkElementName = (
-  element: ElementNode,
+  element: XmlElement,
   name: ResolvedCodecName | undefined,
   options: SchemaAST.ParseOptions,
 ) => {
@@ -65,7 +70,7 @@ const checkElementName = (
       Effect.fail,
     );
   }
-  if (hasExpandedName(element.name, name)) return Effect.succeed(name);
+  if (hasExpandedName(elementExpandedName(element), name)) return Effect.succeed(name);
   return Effect.flatMap(
     issueAt(
       `Expected XML element ${JSON.stringify(codecNameLabel(name))}`,
@@ -77,81 +82,68 @@ const checkElementName = (
   );
 };
 
-const lexicalNil = (attribute: Attribute, options: SchemaAST.ParseOptions) => {
-  if (attribute.value === "true" || attribute.value === "1") return Effect.succeed(true);
-  if (attribute.value === "false" || attribute.value === "0") return Effect.succeed(false);
+const lexicalNil = (value: string, element: XmlElement, options: SchemaAST.ParseOptions) => {
+  if (value === "true" || value === "1") return Effect.succeed(true);
+  if (value === "false" || value === "0") return Effect.succeed(false);
   return Effect.flatMap(
-    issueAt("xsi:nil must be one of true, 1, false, or 0", attribute, options, attribute),
+    issueAt("xsi:nil must be one of true, 1, false, or 0", value, options, element),
     Effect.fail,
   );
 };
 
-const withoutNilAttribute = (element: ElementNode) =>
+const withoutAttributeKey = (element: XmlElement, omittedKey: string) =>
   Effect.map(CurrentDecodeState, (state) => {
-    const fields = {
-      name: element.name,
-      namespaceDeclarations: element.namespaceDeclarations,
-      attributes: element.attributes.filter((attribute) => !isNilAttribute(attribute)),
-      children: element.children,
-    };
-    const projected =
-      element.span === undefined
-        ? new ElementNode(fields)
-        : new ElementNode({ ...fields, span: element.span });
+    const attributes: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const key of Object.keys(element.attributes)) {
+      if (key !== omittedKey) attributes[key] = element.attributes[key]!;
+    }
+    const projected: XmlElement = { ...element, attributes };
     registerProjectionAlias(state, element, projected);
     return projected;
   });
 
 const nilledContentIssues = (
-  element: ElementNode,
+  element: XmlElement,
+  nilKey: string,
   options: SchemaAST.ParseOptions,
   ast: SchemaAST.AST,
 ) =>
   Effect.flatMap(CurrentDecodeState, (state) => {
-    const nodes: Array<Attribute | Child> = [];
+    const issues: Array<SchemaIssue.Issue> = [];
+    const location = state?.positions.get(element);
+
+    const makeIssue = (message: string, target: XmlChild | string | undefined) => {
+      const issue = new SchemaIssue.InvalidValue({ message }, target, options);
+      return location === undefined ? issue : associateSource(issue, { location: () => location });
+    };
+
     if (options.onExcessProperty === "error") {
-      for (const attribute of element.attributes) {
-        if (!isNilAttribute(attribute) && !isXmlSpaceAttribute(attribute)) nodes.push(attribute);
+      for (const key of Object.keys(element.attributes)) {
+        if (key !== nilKey && !isNamespaceDeclarationKey(key) && !isXmlSpaceAttributeKey(key)) {
+          issues.push(
+            makeIssue("Unexpected XML attribute on an xsi:nil element", element.attributes[key]),
+          );
+        }
       }
     }
     for (const child of element.children) {
-      if (isText(child) || isCData(child) || isElement(child)) nodes.push(child);
-      else if (!isComment(child) && !isProcessingInstruction(child)) nodes.push(child);
+      issues.push(makeIssue("An xsi:nil element must not contain text or child elements", child));
     }
-    if (nodes.length === 0) return Effect.void;
-
-    const issues = nodes.map((node) => {
-      const issue = new SchemaIssue.InvalidValue(
-        {
-          message: isAttribute(node)
-            ? "Unexpected XML attribute on an xsi:nil element"
-            : "An xsi:nil element must not contain text, CDATA, or child elements",
-        },
-        node,
-        options,
-      );
-      const location = state?.positions.get(node);
-      return location === undefined
-        ? issue
-        : associateSource(issue, {
-            location: () => location,
-          });
-    });
-    return failIssues(ast, issues, element, options);
+    return issues.length === 0 ? Effect.void : failIssues(ast, issues, element, options);
   });
 
 /** Adds explicit xsi:nil null semantics to an XML element codec. */
-export const Nil = <S extends Encodes<ElementNode>>(
+export const Nil = <S extends Encodes<XmlElement>>(
   element: S,
-): Schema.Codec<S["Type"] | null, ElementNode, S["DecodingServices"], S["EncodingServices"]> => {
+): Schema.Codec<S["Type"] | null, XmlElement, S["DecodingServices"], S["EncodingServices"]> => {
   const placement = getPlacement(element);
   if (placement?.kind !== "element") {
     throw new Error("Xml.Nil requires an XML element codec with retained placement");
   }
 
-  const raw = encoded(isElement, placement);
+  const raw = encoded(isXmlElement, placement);
   const nullable = Schema.NullOr(element);
-  return raw.pipe(
+  const codec = raw.pipe(
     Schema.decodeTo(
       nullable,
       SchemaTransformation.transformEffect({
@@ -160,41 +152,38 @@ export const Nil = <S extends Encodes<ElementNode>>(
             const expectedName =
               resolvedCodecName(placement.name) ?? resolvePlacementName(scope, placement.token);
             return Effect.flatMap(checkElementName(input, expectedName, options), () => {
-              const controls = input.attributes.filter(isNilAttribute);
-              if (controls.length > 1) {
-                return Effect.flatMap(
-                  issueAt(
-                    "An XML element must not contain duplicate xsi:nil attributes",
-                    controls,
-                    options,
-                    input,
-                  ),
-                  Effect.fail,
-                );
-              }
-              const control = controls[0];
+              const control = findAttribute(input, nilAttrName);
               if (control === undefined) return Effect.succeed(input);
-              return Effect.flatMap(lexicalNil(control, options), (nilled) => {
-                if (!nilled) return withoutNilAttribute(input);
-                return Effect.as(nilledContentIssues(input, options, raw.ast), null);
+              return Effect.flatMap(lexicalNil(control.value, input, options), (nilled) => {
+                if (!nilled) return withoutAttributeKey(input, control.key);
+                return Effect.as(nilledContentIssues(input, control.key, options, raw.ast), null);
               });
             });
           }),
         encode: (input, options) => {
           if (input !== null) {
-            const controls = input.attributes.filter(isNilAttribute);
-            return controls.length === 0
-              ? Effect.succeed(input)
-              : Effect.fail(
-                  new SchemaIssue.InvalidValue(
-                    {
-                      message:
-                        "A non-null Xml.Nil value cannot encode an xsi:nil control attribute",
-                    },
-                    controls,
-                    options,
-                  ),
-                );
+            return Effect.flatMap(CurrentEncodeState, (state) => {
+              const meta = state?.elements.get(input);
+              const conflictingValue =
+                meta !== undefined
+                  ? meta.attributes.find(
+                      (attr) =>
+                        attr.name.localName === "nil" && attr.name.namespaceUri === xsiNamespace,
+                    )?.value
+                  : findAttribute(input, nilAttrName)?.value;
+              return conflictingValue === undefined
+                ? Effect.succeed(input)
+                : Effect.fail(
+                    new SchemaIssue.InvalidValue(
+                      {
+                        message:
+                          "A non-null Xml.Nil value cannot encode an xsi:nil control attribute",
+                      },
+                      conflictingValue,
+                      options,
+                    ),
+                  );
+            });
           }
           return Effect.flatMap(PlacementBindings, (scope) => {
             const name =
@@ -209,28 +198,47 @@ export const Nil = <S extends Encodes<ElementNode>>(
               );
             }
             return Effect.map(CurrentEncodeState, (state) => {
-              const output = new ElementNode({
-                name: new AstName(name),
-                namespaceDeclarations: [],
-                attributes: [
-                  new Attribute({
-                    name: new AstName({
-                      localName: "nil",
-                      namespaceUri: xsiNamespace,
-                      prefix: "xsi",
-                    }),
-                    value: "true",
-                  }),
-                ],
+              const attributes: Record<string, string> = Object.create(null) as Record<
+                string,
+                string
+              >;
+              attributes["xsi:nil"] = "true";
+              const output: XmlElement = {
+                name: formatQualifiedName(name),
+                namespace: name.namespaceUri ?? "",
+                localName: name.localName,
+                attributes,
                 children: [],
+              };
+              state?.elements.set(output, {
+                name,
+                attributes: [{ name: nilAttrName, value: "true" }],
               });
-              state?.typed.add(output);
-              if (placement.structured) state?.structured.add(output);
               return output;
             });
           });
         },
       }),
     ),
+  );
+
+  return delegateRequired(
+    codec,
+    (effect) => effect,
+    (effect, options) =>
+      Effect.flatMap(CurrentEncodeState, (existing) => {
+        if (existing !== undefined) return effect;
+        const standaloneState = xmlEncodeState({});
+        return Effect.flatMap(
+          Effect.provideService(effect, CurrentEncodeState, standaloneState),
+          (encodedValue) =>
+            isXmlElement(encodedValue)
+              ? (resolveElementTree(encodedValue, standaloneState, {}, options) as Effect.Effect<
+                  typeof encodedValue,
+                  SchemaIssue.Issue
+                >)
+              : Effect.succeed(encodedValue),
+        );
+      }),
   );
 };

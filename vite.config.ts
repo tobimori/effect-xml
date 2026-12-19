@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { dirname, relative, resolve } from "node:path";
 import { defineConfig, normalizePath, transformWithOxc } from "vite-plus";
 
-const facadeEntries = ["src/index.ts", "src/xml.ts", "src/xml-node.ts"];
+const facadeEntries = ["src/index.ts", "src/xml.ts"];
 const resolvedFacadeEntries = new Set<string>();
 const facadeTransforms = new Map<string, Awaited<ReturnType<typeof transformWithOxc>>>();
 

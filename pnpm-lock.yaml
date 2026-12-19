@@ -120,10 +120,6 @@ overrides:
 importers:
 
   .:
-    dependencies:
-      effect:
-        specifier: 4.0.0-rc.113
-        version: 4.0.0-rc.113
     devDependencies:
       '@changesets/cli':
         specifier: 3.0.1
@@ -132,8 +128,8 @@ importers:
         specifier: 0.38.0
         version: 0.38.0
       '@effect/vitest':
-        specifier: 4.0.0-rc.113
-        version: 4.0.0-rc.113(effect@4.0.0-rc.113)(vitest@5.0.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vitest@5.0.0)
       '@oxlint/plugins':
         specifier: 1.80.0
         version: 1.80.0
@@ -143,6 +139,9 @@ importers:
       '@vitest/browser-preview':
         specifier: 5.0.0
         version: 5.0.0(@voidzero-dev/vite-plus-core@0.3.0(@types/node@24.13.3)(publint@0.3.24)(typescript@7.0.2)(yaml@2.9.0))(vitest@5.0.0)
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
       oxlint:
         specifier: 1.80.0
         version: 1.80.0(oxlint-tsgolint@7.0.2001)(vite-plus@0.3.0(@types/node@24.13.3)(@voidzero-dev/vite-plus-core@0.3.0(@types/node@24.13.3)(publint@0.3.24)(typescript@7.0.2)(yaml@2.9.0))(publint@0.3.24)(typescript@7.0.2)(yaml@2.9.0))
@@ -293,10 +292,10 @@ packages:
     resolution: {integrity: sha512-eazN0kX+WNT1jNjIm/l5esnkpKVfd1wNh2ig0pfaULKuI2PZh0JwjbepDPUr6MWx5cqOiUgwStNf5hGhg2w00g==}
     hasBin: true
 
-  '@effect/vitest@4.0.0-rc.113':
-    resolution: {integrity: sha512-ebuPhtZmumq1967n0vgF0sgAx/8tRHMmNGOdH1Oya1jKzV2Yoqhlv8WCGT0N//PuaV/Pc/zky3mmDvxmW81FiQ==}
+  '@effect/vitest@4.2.1':
+    resolution: {integrity: sha512-7F/u/v1xbegPssiyTjGUzpFe2U0V/+jJ4I0KgPPjdc4HNHb35fDPJBWd57Ok8GdT2EDF9n8DIa6EHMcFCCFQfg==}
     peerDependencies:
-      effect: ^4.0.0-rc.113
+      effect: ^4.2.1
       vitest: '>=5.0.0 <6.0.0'
 
   '@jridgewell/resolve-uri@3.1.2':
@@ -1236,8 +1235,8 @@ packages:
   dom-accessibility-api@0.5.16:
     resolution: {integrity: sha512-X7BJ2yElsnOJ30pZF4uIIDfBEVgF4XEBxL9Bxhy6dnrm5hkzqmsWHGTiHqRiITNhMyFLyAiWndIJP7Z1NTteDg==}
 
-  effect@4.0.0-rc.113:
-    resolution: {integrity: sha512-uZ4Bh7KSlw2sdVdNDHPLSNjLGH+MWap7cheIHZoB/1T/ZJ3pvI4KiN3kUp50MpFKXhygOMmReJJOwWMQPwpPAg==}
+  effect@4.2.1:
+    resolution: {integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==}
 
   es-module-lexer@2.3.2:
     resolution: {integrity: sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw==}
@@ -1665,9 +1664,11 @@ packages:
 
   yuku-codegen@0.5.48:
     resolution: {integrity: sha512-p7HxD5Xl4jzDzqMrGePAOeSHmRY4g58h4HuGq15weQFPxuPWd/W6e7nqp/+Lea6JfpOdBwJOAyXFqIZ/J9Zfnw==}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-parser@0.5.48:
     resolution: {integrity: sha512-OWBfhrpgK9+/4+IXG9oT8Bao4AhViQA7vdyNNH7EUg8dQYgwa70XtIBWTpCEme1P1ECyoDNYkn0wT63f8XRcVA==}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
 snapshots:
 
@@ -1832,9 +1833,9 @@ snapshots:
       '@effect/tsgo-win32-arm64': 0.38.0
       '@effect/tsgo-win32-x64': 0.38.0
 
-  '@effect/vitest@4.0.0-rc.113(effect@4.0.0-rc.113)(vitest@5.0.0)':
+  '@effect/vitest@4.2.1(effect@4.2.1)(vitest@5.0.0)':
     dependencies:
-      effect: 4.0.0-rc.113
+      effect: 4.2.1
       vitest: 5.0.0(@types/node@24.13.3)(@vitest/browser-preview@5.0.0)(@voidzero-dev/vite-plus-core@0.3.0(@types/node@24.13.3)(publint@0.3.24)(typescript@7.0.2)(yaml@2.9.0))
 
   '@jridgewell/resolve-uri@3.1.2': {}
@@ -2426,7 +2427,7 @@ snapshots:
 
   dom-accessibility-api@0.5.16: {}
 
-  effect@4.0.0-rc.113: {}
+  effect@4.2.1: {}
 
   es-module-lexer@2.3.2: {}
 

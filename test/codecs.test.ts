@@ -1,6 +1,9 @@
+import * as Effect from "effect/Effect";
+import { Xml as EncodingXml } from "effect/encoding";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
 
 import * as Xml from "../src/xml.ts";
@@ -35,7 +38,6 @@ describe("document codecs", () => {
           ),
         }),
       ),
-      { pretty: false },
     );
     const source =
       '<rss version="2.0">' +
@@ -65,14 +67,205 @@ describe("document codecs", () => {
       },
     };
 
-    const decoded = Schema.decodeSync(rss)(source);
-    const encoded = Schema.encodeSync(rss)(expected);
-
-    expect(decoded).toEqual(expected);
-    expect(encoded).toBe(source);
+    expect(Schema.decodeSync(rss)(source)).toEqual(expected);
+    expect(Schema.encodeSync(rss)(expected)).toBe(source);
   });
 
-  it("preserves mixed Atom XHTML child kinds through a union", () => {
+  it("supports attributes + text on the same element including empty text", () => {
+    const amount = Xml.Document(
+      Xml.Element(
+        "Amount",
+        Xml.Struct({
+          currency: Xml.Attribute("Currency", Schema.String),
+          value: Xml.Text(Schema.String),
+        }),
+      ),
+    );
+
+    expect(Schema.decodeSync(amount)('<Amount Currency="CHF">12.50</Amount>')).toEqual({
+      currency: "CHF",
+      value: "12.50",
+    });
+    expect(Schema.encodeSync(amount)({ currency: "CHF", value: "12.50" })).toBe(
+      '<Amount Currency="CHF">12.50</Amount>',
+    );
+
+    expect(Schema.decodeSync(amount)('<Amount Currency="CHF"/>')).toEqual({
+      currency: "CHF",
+      value: "",
+    });
+    expect(Schema.encodeSync(amount)({ currency: "CHF", value: "" })).toBe(
+      '<Amount Currency="CHF"></Amount>',
+    );
+  });
+
+  it("supports pinned namespace prefixes, root hoisting, and XML declarations", () => {
+    const ns = Xml.Namespace("http://example.test/ns", { prefix: "ex" });
+    const doc = Xml.Document(
+      ns.Element(
+        "Msg",
+        Xml.Struct({
+          ver: ns.Attribute("ver", Schema.String),
+          amt: ns.Element("Amt", Schema.Number),
+          plain: Xml.Element("Plain", Schema.String),
+        }),
+      ),
+      { declaration: true, namespaces: [ns] },
+    );
+
+    const value = { ver: "1", amt: 42, plain: "ok" };
+    const xml = Schema.encodeSync(doc)(value);
+
+    expect(xml).toBe(
+      '<?xml version="1.0" encoding="UTF-8"?>' +
+        '<ex:Msg xmlns:ex="http://example.test/ns" ex:ver="1">' +
+        "<ex:Amt>42</ex:Amt>" +
+        "<Plain>ok</Plain>" +
+        "</ex:Msg>",
+    );
+    expect(Schema.decodeSync(doc)(xml)).toEqual(value);
+
+    // Also accepts any bound prefix for the same URI on decode
+    const altPrefix =
+      '<p:Msg xmlns:p="http://example.test/ns" p:ver="1"><p:Amt>42</p:Amt><Plain>ok</Plain></p:Msg>';
+    expect(Schema.decodeSync(doc)(altPrefix)).toEqual(value);
+  });
+
+  it("enforces strict child ordering when ordered: true", () => {
+    const ordered = Xml.Document(
+      Xml.Element(
+        "record",
+        Xml.Struct(
+          {
+            first: Xml.Element(Schema.String),
+            middle: Schema.optionalKey(Xml.Element(Schema.String)),
+            items: Xml.Array(Xml.Element("item", Schema.String)),
+            last: Xml.Element(Schema.String),
+          },
+          { ordered: true },
+        ),
+      ),
+    );
+
+    expect(
+      Schema.decodeSync(ordered)(
+        "<record><first>A</first><item>1</item><item>2</item><last>Z</last></record>",
+      ),
+    ).toEqual({ first: "A", items: ["1", "2"], last: "Z" });
+
+    const outOfOrder = failureText(
+      Schema.decodeResult(ordered)("<record><last>Z</last><first>A</first></record>"),
+    );
+    expect(outOfOrder).toContain("out of order");
+    expect(outOfOrder).toContain("first");
+
+    const splitArray = failureText(
+      Schema.decodeResult(ordered)(
+        "<record><first>A</first><item>1</item><last>Z</last><item>2</item></record>",
+      ),
+    );
+    expect(splitArray).toContain("out of order");
+  });
+
+  it("supports root tag unions and attribute-discriminated content unions", () => {
+    const ping = Xml.Element(
+      "Ping",
+      Xml.Struct({
+        kind: Xml.Attribute(Schema.Literal("ping")),
+      }),
+    );
+    const pong = Xml.Element(
+      "Pong",
+      Xml.Struct({
+        kind: Xml.Attribute(Schema.Literal("pong")),
+      }),
+    );
+    const rootUnion = Xml.Document(Xml.Union([ping, pong]));
+
+    expect(Schema.decodeSync(rootUnion)('<Pong kind="pong"/>')).toEqual({ kind: "pong" });
+    expect(Schema.encodeSync(rootUnion)({ kind: "ping" })).toBe('<Ping kind="ping"></Ping>');
+
+    const req = Xml.Document(
+      Xml.Element(
+        "Request",
+        Xml.Union([
+          Xml.Struct({
+            type: Xml.Attribute("Type", Schema.Literal("Pay")),
+            amount: Xml.Element("Amount", Schema.Number),
+          }),
+          Xml.Struct({
+            type: Xml.Attribute("Type", Schema.Literal("Cancel")),
+            ref: Xml.Element("Ref", Schema.String),
+          }),
+        ]),
+      ),
+    );
+
+    expect(Schema.decodeSync(req)('<Request Type="Cancel"><Ref>abc</Ref></Request>')).toEqual({
+      type: "Cancel",
+      ref: "abc",
+    });
+    expect(Schema.encodeSync(req)({ type: "Pay", amount: 10 })).toBe(
+      '<Request Type="Pay"><Amount>10</Amount></Request>',
+    );
+  });
+
+  it("supports DocumentBytes, hex/base64 binary fields, Nil, and streaming Xml.elements", () => {
+    const doc = Xml.DocumentBytes(
+      Xml.Element(
+        "Envelope",
+        Xml.Struct({
+          mac: Xml.Element("Mac", Schema.Uint8ArrayFromHex),
+          sig: Xml.Element("Sig", Schema.Uint8ArrayFromBase64),
+          opt: Xml.Nil(Xml.Element("Opt", Schema.String)),
+        }),
+      ),
+    );
+
+    const value = {
+      mac: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+      sig: new Uint8Array([1, 2, 3]),
+      opt: null,
+    };
+    const bytes = Schema.encodeSync(doc)(value);
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(Schema.decodeSync(doc)(bytes)).toEqual(value);
+
+    // Direct streaming interop with effect/encoding Xml.elements
+    const itemCodec = Xml.Element("item", Schema.String);
+    const streamed = Effect.runSync(
+      Stream.make("<feed><item>A</item><item>B</item></feed>").pipe(
+        Stream.pipeThroughChannel(EncodingXml.decodeString({ namespaces: "strict" })),
+        Stream.pipeThroughChannel(EncodingXml.elements(["feed", "item"])),
+        Stream.mapEffect((el) => Schema.decodeEffect(itemCodec)(el)),
+        Stream.runCollect,
+      ),
+    );
+    expect(streamed).toEqual(["A", "B"]);
+  });
+
+  it("rejects duplicate known children and reports excess children with line/column", () => {
+    const codec = Xml.Document(
+      Xml.Element("record", Xml.Struct({ title: Xml.Element(Schema.String) })),
+    );
+
+    expect(
+      failureText(Schema.decodeResult(codec)("<record><title>A</title><title>B</title></record>")),
+    ).toContain("title");
+
+    const excess = failureText(
+      Schema.decodeResult(codec)(
+        "<record>\n  <title>A</title>\n  <unknown>B</unknown>\n</record>",
+        {
+          onExcessProperty: "error",
+        },
+      ),
+    );
+    expect(excess).toContain("unknown");
+    expect(excess).toContain("line 3, column 3");
+  });
+
+  it("preserves mixed text and element children through a union", () => {
     const text = Xml.Text(Schema.String).pipe(
       Schema.decodeTo(
         Schema.Struct({ kind: Schema.Literal("text"), value: Schema.String }),
@@ -82,19 +275,7 @@ describe("document codecs", () => {
         }),
       ),
     );
-
-    const cdata = Xml.CData(Schema.String).pipe(
-      Schema.decodeTo(
-        Schema.Struct({ kind: Schema.Literal("cdata"), value: Schema.String }),
-        SchemaTransformation.transform({
-          decode: (value) => ({ kind: "cdata" as const, value }),
-          encode: (value) => value.value,
-        }),
-      ),
-    );
-
-    const xhtml = Xml.Namespace("http://www.w3.org/1999/xhtml");
-    const strong = xhtml.Element("strong", Schema.String).pipe(
+    const strong = Xml.Element("strong", Schema.String).pipe(
       Schema.decodeTo(
         Schema.Struct({ kind: Schema.Literal("strong"), value: Schema.String }),
         SchemaTransformation.transform({
@@ -104,122 +285,16 @@ describe("document codecs", () => {
       ),
     );
 
-    const atom = Xml.Namespace("http://www.w3.org/2005/Atom");
-    const content = Xml.Document(
-      atom.Element(
-        "content",
-        Xml.Struct({
-          type: Xml.Attribute("type", Schema.Literal("xhtml")),
-          div: xhtml.Element("div", Xml.Array(Xml.Union([text, cdata, strong]))),
-        }),
-      ),
-      { pretty: false },
-    );
+    const codec = Xml.Document(Xml.Element("p", Xml.Array(Xml.Union([text, strong]))));
+    const value = [
+      { kind: "text" as const, value: "A " },
+      { kind: "strong" as const, value: "bold" },
+      { kind: "text" as const, value: " end" },
+    ];
+    const source = "<p>A <strong>bold</strong> end</p>";
 
-    const value = {
-      type: "xhtml" as const,
-      div: [
-        { kind: "text" as const, value: "A " },
-        { kind: "strong" as const, value: "bold" },
-        { kind: "cdata" as const, value: " ending" },
-      ],
-    };
-    const source =
-      '<content xmlns="http://www.w3.org/2005/Atom" type="xhtml">' +
-      '<div xmlns="http://www.w3.org/1999/xhtml">' +
-      "A " +
-      "<strong>bold</strong>" +
-      "<![CDATA[ ending]]>" +
-      "</div>" +
-      "</content>";
-
-    const decoded = Schema.decodeSync(content)(source);
-    const encoded = Schema.encodeSync(content)(value);
-
-    expect(decoded).toEqual(value);
-    expect(encoded).toBe(source);
-  });
-
-  it("routes known children independent of source order and emits schema order", () => {
-    const codec = Xml.Document(
-      Xml.Element(
-        "record",
-        Xml.Struct({
-          first: Xml.Element(Schema.String),
-          second: Xml.Element(Schema.String),
-        }),
-      ),
-      { pretty: false },
-    );
-
-    const decoded = Schema.decodeSync(codec)("<record><second>B</second><first>A</first></record>");
-    const encoded = Schema.encodeSync(codec)({ first: "A", second: "B" });
-
-    expect(decoded).toEqual({ first: "A", second: "B" });
-    expect(encoded).toBe("<record><first>A</first><second>B</second></record>");
-  });
-
-  it("rejects duplicate known children", () => {
-    const codec = Xml.Document(
-      Xml.Element(
-        "record",
-        Xml.Struct({
-          title: Xml.Element(Schema.String),
-        }),
-      ),
-    );
-    const source = "<record><title>A</title><title>B</title></record>";
-
-    const message = failureText(Schema.decodeResult(codec)(source));
-
-    expect(message).toContain("title");
-  });
-
-  it("reports excess children when requested", () => {
-    const codec = Xml.Document(
-      Xml.Element(
-        "record",
-        Xml.Struct({
-          title: Xml.Element(Schema.String),
-        }),
-      ),
-    );
-    const source = "<record><title>A</title><unknown>B</unknown></record>";
-
-    const result = Schema.decodeResult(codec)(source, {
-      onExcessProperty: "error",
-    });
-    const message = failureText(result);
-
-    expect(message).toContain("unknown");
-  });
-
-  it("canonicalizes Text and CDATA runs assigned to tuple slots", () => {
-    const codec = Xml.Document(
-      Xml.Element(
-        "r",
-        Xml.Tuple([Xml.Text(Schema.String), Xml.CData(Schema.String), Xml.Text(Schema.String)]),
-      ),
-      { pretty: false },
-    );
-
-    const decoded = Schema.decodeSync(codec)("<r>a&#98;<![CDATA[c]]><![CDATA[d]]>e</r>");
-    const encoded = Schema.encodeSync(codec)(["ab", "]]>", "e"]);
-    const decodedEncoded = Schema.decodeSync(codec)(encoded);
-
-    expect(decoded).toEqual(["ab", "cd", "e"]);
-    expect(encoded).toBe("<r>ab<![CDATA[]]]]><![CDATA[>]]>e</r>");
-    expect(decodedEncoded).toEqual(["ab", "]]>", "e"]);
-  });
-
-  it("rejects adjacent tuple slots that cannot have a canonical boundary", () => {
-    const codec = Xml.Document(
-      Xml.Element("r", Xml.Tuple([Xml.CData(Schema.String), Xml.CData(Schema.String)])),
-    );
-
-    const message = failureText(Schema.encodeResult(codec)(["a", "b"]));
-
-    expect(message).toContain("Adjacent ordered XML CData items");
+    expect(Schema.decodeSync(codec)(source)).toEqual(value);
+    expect(Schema.encodeSync(codec)(value)).toBe(source);
   });
 
   it("isolates field names when one nameless suspended codec is shared", () => {
@@ -229,45 +304,104 @@ describe("document codecs", () => {
       return Xml.Element(Schema.String);
     });
 
-    const codec = Xml.Document(
-      Xml.Element(
-        "record",
-        Xml.Struct({
-          left: shared,
-          right: shared,
-        }),
-      ),
-      { pretty: false },
-    );
+    const codec = Xml.Document(Xml.Element("record", Xml.Struct({ left: shared, right: shared })));
 
     expect(forced).toBe(0);
-
-    const decoded = Schema.decodeSync(codec)("<record><left>A</left><right>B</right></record>");
-    const encoded = Schema.encodeSync(codec)({ left: "A", right: "B" });
-
-    expect(decoded).toEqual({ left: "A", right: "B" });
-    expect(encoded).toBe("<record><left>A</left><right>B</right></record>");
+    expect(Schema.decodeSync(codec)("<record><left>A</left><right>B</right></record>")).toEqual({
+      left: "A",
+      right: "B",
+    });
+    expect(Schema.encodeSync(codec)({ left: "A", right: "B" })).toBe(
+      "<record><left>A</left><right>B</right></record>",
+    );
     expect(forced).toBe(1);
   });
 
-  it("converts scalar attribute and element values", () => {
-    const codec = Xml.Document(
-      Xml.Element(
-        "enclosure",
-        Xml.Struct({
-          length: Xml.Attribute("length", Schema.FiniteFromString),
-          duration: Xml.Element(Schema.FiniteFromString),
-        }),
-      ),
-      { pretty: false },
+  it("enforces review regression invariants", () => {
+    // 1. Nil checks expanded XSI name, not lexical "xsi" prefix
+    const xsi = Xml.Namespace("http://www.w3.org/2001/XMLSchema-instance", { prefix: "ctrl" });
+    const other = Xml.Namespace("http://example.test/other", { prefix: "xsi" });
+    const nilWithXsi = Xml.Document(
+      Xml.Nil(Xml.Element("r", Xml.Struct({ control: xsi.Attribute("nil", Schema.String) }))),
     );
-    const source = '<enclosure length="12345">' + "<duration>61.5</duration>" + "</enclosure>";
-    const value = { length: 12_345, duration: 61.5 };
+    expect(Result.isFailure(Schema.encodeResult(nilWithXsi)({ control: "true" }))).toBe(true);
+    const nilWithOther = Xml.Document(
+      Xml.Nil(Xml.Element("r", Xml.Struct({ control: other.Attribute("nil", Schema.String) }))),
+    );
+    const otherXml = Schema.encodeSync(nilWithOther)({ control: "true" });
+    expect(Schema.decodeSync(nilWithOther)(otherXml)).toEqual({ control: "true" });
 
-    const decoded = Schema.decodeSync(codec)(source);
-    const encoded = Schema.encodeSync(codec)(value);
+    // 2. Standalone Element encoding resolves namespaces and avoids attribute collisions
+    const unprefixedNs = Xml.Namespace("http://example.test/ns");
+    const standalone = unprefixedNs.Element(
+      "r",
+      Xml.Struct({
+        nsAttr: unprefixedNs.Attribute("id", Schema.String),
+        plainAttr: Xml.Attribute("id", Schema.String),
+      }),
+    );
+    const encodedStandalone = Schema.encodeSync(standalone)({ nsAttr: "1", plainAttr: "2" });
+    expect(Schema.decodeSync(standalone)(encodedStandalone)).toEqual({
+      nsAttr: "1",
+      plainAttr: "2",
+    });
 
-    expect(decoded).toEqual(value);
-    expect(encoded).toBe(source);
+    // 3. Empty Struct respects onExcessProperty: "error" in content unions
+    const emptyUnion = Xml.Document(
+      Xml.Element(
+        "r",
+        Xml.Union([Xml.Struct({}), Xml.Struct({ a: Xml.Element("a", Schema.String) })]),
+      ),
+    );
+    expect(Schema.decodeSync(emptyUnion)("<r><a>v</a></r>", { onExcessProperty: "error" })).toEqual(
+      { a: "v" },
+    );
+
+    // 4. Reject invalid NCName and unqualified xmlns attribute names
+    expect(() => Xml.Element("p:r", Schema.String)).toThrow();
+    expect(() => Xml.Attribute("xmlns", Schema.String)).toThrow();
+    expect(() => Xml.Struct({ xmlns: Xml.Attribute(Schema.String) })).toThrow();
+
+    // 5. Invalid parser limits fail as schema issues rather than defects
+    const badLimit = Xml.Document(Xml.Element("r", Schema.String), { maxDepth: 0 });
+    expect(Result.isFailure(Schema.decodeResult(badLimit)("<r>x</r>"))).toBe(true);
+
+    // 6. Optional empty text is rejected on encode
+    const optText = Xml.Document(
+      Xml.Element("r", Xml.Struct({ text: Xml.Text(Schema.String).pipe(Schema.optionalKey) })),
+    );
+    expect(Result.isFailure(Schema.encodeResult(optText)({ text: "" }))).toBe(true);
+
+    // 7. Sound toEncoded projections for Union, Array, and Tuple
+    const elA = Xml.Element("a", Schema.String);
+    const elB = Xml.Element("b", Schema.String);
+    expect(
+      Result.isFailure(Schema.decodeUnknownResult(Schema.toEncoded(Xml.Union([elA, elB])))("x")),
+    ).toBe(true);
+    expect(
+      Result.isFailure(Schema.decodeUnknownResult(Schema.toEncoded(Xml.Array(elA)))(["x"])),
+    ).toBe(true);
+    expect(
+      Result.isFailure(Schema.decodeUnknownResult(Schema.toEncoded(Xml.Tuple([elA])))([])),
+    ).toBe(true);
+
+    // 8. Branch-local provenance in content unions under errors: "all"
+    const strictVal = Schema.String.check(Schema.isPattern(/^ok$/u));
+    const branchUnion = Xml.Document(
+      Xml.Element(
+        "r",
+        Xml.Union([
+          Xml.Struct({ v: Xml.Element("A", strictVal) }),
+          Xml.Struct({ v: Xml.Element("B", strictVal) }),
+        ]),
+      ),
+    );
+    const branchErr = failureText(
+      Schema.decodeResult(branchUnion)("<r>\n  <A>bad</A>\n  <B>bad</B>\n</r>", {
+        errors: "all",
+      }),
+    );
+    expect(branchErr).toContain("line 2, column 3");
+    expect(branchErr).toContain("line 3, column 3");
   });
 });

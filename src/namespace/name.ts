@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { isNcName } from "../parser/character.ts";
+import { isNcName } from "../internal/xml-char.ts";
 import { validateBinding, xmlnsNamespace } from "./validation.ts";
 
 const nameTypeId = Symbol("effect-xml/Xml/Name");
